@@ -1,0 +1,176 @@
+# Central configuration for the FEA-USP academic research monorepo.
+# Paths are resolved relative to the workspace root (directory containing this file).
+
+[paths]
+cache_dir = "cache"
+data_dir = "data"
+logs_dir = "logs"
+http_cache_db = "cache/http_cache.sqlite"
+database = "data/fea_usp_docentes.sqlite"
+publications_cache_dir = "cache/publications"
+publications_raw_dir = "cache/publications/raw"
+faculty_overrides = "faculty_overrides.toml"
+
+[http]
+user_agent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
+timeout_seconds = 20
+max_retries = 3
+retry_backoff_seconds = 1.5
+request_delay_seconds = 0.25
+cache_ttl_hours = 168
+mailto = "pesquisa-fea@usp.br"
+
+[faculty.search]
+unidade_sigla = "FEA"
+unidade_codigo_usp = 12
+instituicao_ror = "https://ror.org/036rp1748"
+departamento_slug = "economia"
+departamento_nome = "Economia"
+departamento_prefixo_jupiter = "EAE"
+servidores_nome_filtro = ""
+incluir_seniores = true
+incluir_emeritos = true
+incluir_chefes_historicos = true
+incluir_conselho = true
+incluir_coordenadores = true
+incluir_todos_fea_fallback = false
+
+[faculty.sources]
+enable_fea_portal = true
+enable_fea_profiles = true
+enable_jupiterweb = true
+enable_janus = true
+enable_orcid = true
+enable_orcid_works = true
+enable_usp_bdpi = true
+enable_openalex = true
+enable_mentorships = true
+enable_student_papers = true
+
+[faculty.sources.fea_portal]
+base_url = "https://fea.usp.br"
+endpoints_departamento = [
+    { key = "corpo_docente", path = "/{departamento_slug}/pessoas/corpo-docente", categoria = "Docente Ativo" },
+    { key = "professores_seniors", path = "/{departamento_slug}/pessoas/professores-seniors-econ", categoria = "Professor Sênior" },
+    { key = "conselho", path = "/{departamento_slug}/pessoas/conselho", categoria = "Conselho do Departamento" },
+    { key = "coordenadores", path = "/{departamento_slug}/pessoas/coordenadores", categoria = "Coordenador" },
+    { key = "chefes_historicos", path = "/{departamento_slug}/historia-do-departamento/chefes", categoria = "Chefe Histórico" },
+]
+endpoints_unidade = [
+    { key = "fea_emeritos", path = "/fea/pessoas/professores-emeritos", categoria = "Professor Emérito" },
+]
+
+[faculty.sources.jupiterweb]
+base_url = "https://uspdigital.usp.br/jupiterweb"
+disciplina_lista_url = "https://uspdigital.usp.br/jupiterweb/jupDisciplinaLista"
+max_disciplinas_detail = 180
+collect_all_versions = true
+max_versions_per_discipline = 15
+collect_turmas = true
+extra_codes = []
+
+[faculty.sources.janus]
+base_url = "https://uspdigital.usp.br/janus"
+catalog_url = "https://uspdigital.usp.br/janus/catalogoDisciplinasInicial"
+offerings_url = "https://uspdigital.usp.br/janus/disciplinasOferecidasInicial"
+area_codes = ["12131", "12133", "12134"]
+prefixes = ["EAE5", "EAE6", "ECO5"]
+max_disciplinas = 120
+collect_all_versions = true
+max_versions_per_discipline = 10
+collect_turmas = true
+
+[faculty.sources.orcid]
+base_url = "https://pub.orcid.org/v3.0"
+affiliation_query = "Paulo"
+fetch_person_links = true
+rows = 5
+
+[faculty.sources.openalex]
+base_url = "https://api.openalex.org"
+api_key = ""
+max_works_per_author = 0
+per_page = 200
+
+[faculty.sources.usp_bdpi]
+search_url = "https://repositorio.usp.br/result.php"
+
+[faculty.sources.mentorships]
+degree_levels = []
+enable_teses_usp = true
+enable_capes = true
+enable_bdta_usp = true
+capes_min_year = 1987
+
+[publications.http]
+max_download_mb = 35
+max_workers = 6
+use_curl_cffi_fallback = true
+use_extended_sources = true
+
+[publications.playwright]
+enabled = true
+browser = "chromium"
+headless = true
+timeout_ms = 30000
+max_urls_per_pub = 3
+
+[publications.filters]
+departamento_contains = ""
+faculty_name_contains = ""
+min_year = 0
+max_year = 9999
+only_with_doi = false
+doi_filter = ""
+publication_categories = []
+corpus_roles = []
+degree_levels = []
+student_department_contains = ""
+mentor_name_contains = ""
+min_consistency_score = -1.0
+only_sources = []
+exclude_sources = []
+only_missing = true
+only_metadata_only = false
+resolve_openalex_oa_pdf = true
+max_publications = 0
+
+[publications.output]
+save_raw_file = true
+
+[publications.sources.openalex]
+enabled = true
+priority = 10
+
+[publications.sources.unpaywall]
+enabled = true
+priority = 15
+
+[publications.sources.crossref]
+enabled = true
+priority = 20
+
+[publications.sources.usp_bdpi]
+enabled = true
+priority = 25
+
+[publications.sources.capes]
+enabled = true
+priority = 30
+min_title_similarity = 0.88
+
+[publications.sources.semantic_scholar]
+enabled = true
+priority = 35
+
+[publications.sources.openaire]
+enabled = true
+priority = 40
+
+[publications.sources.core]
+enabled = true
+priority = 45
+
+[publications.sources.web_scraper]
+enabled = true
+priority = 90

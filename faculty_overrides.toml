@@ -1,0 +1,13 @@
+# Curated identity overrides for FEA-USP faculty resolution across DB tables and APIs.
+# Keys and values are matched after accent/title normalization.
+
+[aliases]
+"juan herstajn moldau" = "juan hersztajn moldau"
+"eleuterio f da silva prado" = "eleuterio fernando da silva prado"
+
+# Optional deterministic ID pins for researchers whose published names omit surnames
+# or who have split/ambiguous profiles on OpenAlex/ORCID:
+#
+# [pins."david daniel turchick rubin"]
+# openalex_id = "A..."
+# orcid_url = "https://orcid.org/0000-..."

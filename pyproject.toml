@@ -1,0 +1,48 @@
+[project]
+name = "fea-usp-research"
+version = "0.1.0"
+description = "Modular FEA-USP academic data collection, processing, and analysis monorepo."
+readme = "README.md"
+requires-python = ">=3.11"
+dependencies = [
+    "academic-core",
+    "faculty-collector",
+    "publication-collector",
+]
+
+[project.optional-dependencies]
+browser = [
+    "publication-collector[browser]",
+]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3.0",
+    "ruff>=0.8.0",
+    "mypy>=1.13.0",
+]
+
+[tool.uv.workspace]
+members = ["packages/*"]
+
+[tool.uv.sources]
+academic-core = { workspace = true }
+faculty-collector = { workspace = true }
+publication-collector = { workspace = true }
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM"]
+
+[tool.mypy]
+python_version = "3.11"
+warn_unused_ignores = true
+warn_redundant_casts = true
+ignore_missing_imports = true
