@@ -29,6 +29,14 @@ class FacultyUpsert:
     awards_count: int | None = None
     display_name_alternatives: list[str] | None = None
     topics: list[dict[str, Any]] | None = None
+    h_index: int | None = None
+    i10_index: int | None = None
+    two_yr_mean_citedness: float | None = None
+    affiliations_summary: str | None = None
+    is_student_representative: bool | None = None
+    educations_summary: str | None = None
+    employments_summary: str | None = None
+    fundings_summary: str | None = None
     consistency_score: float | None = None
     match_notes: str | None = None
     seen_year: int | None = None
@@ -74,6 +82,18 @@ class DisciplineRecord:
 
 
 @dataclass(slots=True)
+class CourseOfferingRecord:
+    course_code: str
+    offering_code: str
+    source_url: str
+    start_date: str | None = None
+    end_date: str | None = None
+    offering_type: str | None = None
+    instructors: list[tuple[str, bool]] = field(default_factory=list)
+    sessions: list[tuple[int, str, str]] = field(default_factory=list)
+
+
+@dataclass(slots=True)
 class PublicationStub:
     title: str
     faculty_id: int | None = None
@@ -91,6 +111,21 @@ class PublicationStub:
     discovery_source: str | None = None
     keywords: str | None = None
     abstract: str | None = None
+    isbn: str | None = None
+    issn: str | None = None
+    publisher: str | None = None
+    primary_topic: str | None = None
+    topics: str | None = None
+    sdgs: str | None = None
+    fwci: float | None = None
+    reference_count: int | None = None
+    referenced_works: str | None = None
+    grants: str | None = None
+    license: str | None = None
+    oa_version: str | None = None
+    tldr: str | None = None
+    author_affiliations: str | None = None
+    jel_codes: str | None = None
     consistency_score: float | None = None
 
 

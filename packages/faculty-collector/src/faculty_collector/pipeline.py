@@ -8,7 +8,9 @@ import time
 from collections.abc import Callable
 from typing import Any
 
+from academic_core.collection_tracking import CollectionRunTracker
 from academic_core.config import load_faculty_overrides
+from academic_core.db import checkpoint_wal
 from academic_core.http import CachedHttpClient, HttpCache
 
 from .collectors import (
@@ -31,7 +33,11 @@ class FacultyPipeline:
 
     def __init__(self, cfg: FacultyConfig, *, use_cache: bool = True) -> None:
         self.cfg = cfg
-        self.cache = HttpCache(cfg.paths.http_cache_db, ttl_hours=cfg.http.cache_ttl_hours)
+        self.cache = HttpCache(
+            cfg.paths.http_cache_db,
+            ttl_hours=cfg.http.cache_ttl_hours,
+            max_body_bytes=cfg.http.max_cache_body_bytes,
+        )
         self.repo = FacultyRepository(
             cfg.paths.database,
             overrides=load_faculty_overrides(cfg.paths.faculty_overrides),
@@ -67,8 +73,9 @@ class FacultyPipeline:
         skip_janus: bool = False,
         degree_levels: list[str] | None = None,
         max_publication_authors: int | None = None,
+        recollect_all: bool = False,
     ) -> dict[str, Any]:
-        src = self.cfg.sources
+        src = dict(self.cfg.sources)
         stages: dict[str, Any] = {}
         timings: dict[str, float] = {}
         summary: dict[str, Any] = {
@@ -76,9 +83,12 @@ class FacultyPipeline:
             "stages": stages,
             "stage_timings_seconds": timings,
         }
+        tracker = CollectionRunTracker(self.cfg.paths.database, "faculty")
+        tracker.start()
+        run_status = "completed"
         try:
             if src.get("enable_fea_portal", True):
-                fea = FeaPortalCollector(self.cfg, self.client, self.repo)
+                fea = FeaPortalCollector(self.cfg, self.client, self.repo, tracker=tracker)
                 self._run_stage(
                     "faculty_directory",
                     f"FEA Portal directory ({self.cfg.search.departamento_nome})",
@@ -90,7 +100,7 @@ class FacultyPipeline:
                     self._run_stage(
                         "faculty_profiles",
                         "FEA Portal individual profiles",
-                        fea.collect_individual_profiles,
+                        lambda: fea.collect_individual_profiles(recollect_all=recollect_all),
                         stages,
                         timings,
                     )
@@ -102,11 +112,81 @@ class FacultyPipeline:
                     timings,
                 )
 
+            if src.get("enable_orcid", True) and not skip_orcid:
+                orcid = OrcidCollector(self.cfg, self.client, self.repo, tracker=tracker)
+                self._run_stage(
+                    "orcid_identities",
+                    "ORCID researcher identities & profile links",
+                    lambda: orcid.collect_identities(
+                        max_authors=max_publication_authors,
+                        recollect_all=recollect_all,
+                    ),
+                    stages,
+                    timings,
+                )
+
+            if src.get("enable_openalex", True):
+                oa = OpenAlexFacultyCollector(self.cfg, self.client, self.repo, tracker=tracker)
+                if not skip_bibliometrics:
+                    self._run_stage(
+                        "author_bibliometrics",
+                        "OpenAlex author profiles & annual metrics",
+                        lambda: oa.collect_author_profiles(
+                            max_authors=max_publication_authors,
+                            recollect_all=recollect_all,
+                        ),
+                        stages,
+                        timings,
+                    )
+                if not skip_publications:
+                    self._run_stage(
+                        "publication_catalog",
+                        "OpenAlex works catalog",
+                        lambda: oa.collect_publications(
+                            max_authors=max_publication_authors,
+                            recollect_all=recollect_all,
+                        ),
+                        stages,
+                        timings,
+                    )
+
+            if (
+                src.get("enable_orcid", True)
+                and src.get("enable_orcid_works", True)
+                and not skip_orcid
+                and not skip_orcid_works
+                and not skip_publications
+            ):
+                orcid_works = OrcidCollector(self.cfg, self.client, self.repo, tracker=tracker)
+                self._run_stage(
+                    "orcid_works",
+                    "ORCID researcher works catalog",
+                    lambda: orcid_works.collect_works(
+                        max_authors=max_publication_authors,
+                        recollect_all=recollect_all,
+                    ),
+                    stages,
+                    timings,
+                )
+
+            if src.get("enable_usp_bdpi", True) and not skip_bdpi and not skip_publications:
+                bdpi = UspBdpiFacultyCollector(self.cfg, self.client, self.repo, tracker=tracker)
+                self._run_stage(
+                    "usp_bdpi_publications",
+                    "USP BDPI institutional works catalog",
+                    lambda: bdpi.collect(
+                        max_authors=max_publication_authors,
+                        recollect_all=recollect_all,
+                    ),
+                    stages,
+                    timings,
+                )
+
             if src.get("enable_jupiterweb", True) and not skip_jupiterweb:
                 self._run_stage(
                     "undergraduate_disciplines",
                     f"JúpiterWeb undergraduate disciplines ({self.cfg.search.departamento_prefixo_jupiter})",
-                    JupiterWebCollector(self.cfg, self.client, self.repo).collect,
+                    JupiterWebCollector(self.cfg, self.client, self.repo, tracker=tracker).collect,
                     stages,
                     timings,
                 )
@@ -115,64 +195,17 @@ class FacultyPipeline:
                 self._run_stage(
                     "postgraduate_disciplines",
                     "Janus postgraduate disciplines",
-                    JanusCollector(self.cfg, self.client, self.repo).collect,
+                    JanusCollector(self.cfg, self.client, self.repo, tracker=tracker).collect,
                     stages,
                     timings,
                 )
-
-            if src.get("enable_orcid", True) and not skip_orcid:
-                orcid = OrcidCollector(self.cfg, self.client, self.repo)
-                self._run_stage(
-                    "orcid_identities",
-                    "ORCID researcher identities & profile links",
-                    lambda: orcid.collect_identities(max_authors=max_publication_authors),
-                    stages,
-                    timings,
-                )
-                if src.get("enable_orcid_works", True) and not skip_orcid_works and not skip_publications:
-                    self._run_stage(
-                        "orcid_works",
-                        "ORCID researcher works catalog",
-                        lambda: orcid.collect_works(max_authors=max_publication_authors),
-                        stages,
-                        timings,
-                    )
-
-            if src.get("enable_usp_bdpi", True) and not skip_bdpi and not skip_publications:
-                bdpi = UspBdpiFacultyCollector(self.cfg, self.client, self.repo)
-                self._run_stage(
-                    "usp_bdpi_publications",
-                    "USP BDPI institutional works catalog",
-                    lambda: bdpi.collect(max_authors=max_publication_authors),
-                    stages,
-                    timings,
-                )
-
-            if src.get("enable_openalex", True):
-                oa = OpenAlexFacultyCollector(self.cfg, self.client, self.repo)
-                if not skip_bibliometrics:
-                    self._run_stage(
-                        "author_bibliometrics",
-                        "OpenAlex author profiles & annual metrics",
-                        lambda: oa.collect_author_profiles(max_authors=max_publication_authors),
-                        stages,
-                        timings,
-                    )
-                if not skip_publications:
-                    self._run_stage(
-                        "publication_catalog",
-                        "OpenAlex works catalog",
-                        lambda: oa.collect_publications(max_authors=max_publication_authors),
-                        stages,
-                        timings,
-                    )
 
             if src.get("enable_mentorships", True) and not skip_mentorships:
                 if degree_levels:
                     mentorship_cfg = dict(src.get("mentorships") or {})
                     mentorship_cfg["degree_levels"] = list(degree_levels)
                     src["mentorships"] = mentorship_cfg
-                mentorships = MentorshipCollector(self.cfg, self.client, self.repo)
+                mentorships = MentorshipCollector(self.cfg, self.client, self.repo, tracker=tracker)
                 self._run_stage(
                     "student_mentorships",
                     "FEA-USP mentor-student theses & dissertations",
@@ -180,9 +213,18 @@ class FacultyPipeline:
                     stages,
                     timings,
                 )
+                if src.get("enable_openalex", True):
+                    oa_dissert = OpenAlexFacultyCollector(self.cfg, self.client, self.repo, tracker=tracker)
+                    self._run_stage(
+                        "usp_dissertations_openalex",
+                        "OpenAlex USP thesis & dissertation discovery",
+                        oa_dissert.collect_usp_dissertations,
+                        stages,
+                        timings,
+                    )
 
             if src.get("enable_student_papers", True) and src.get("enable_openalex", True) and not skip_student_papers and not skip_publications:
-                oa_students = OpenAlexFacultyCollector(self.cfg, self.client, self.repo)
+                oa_students = OpenAlexFacultyCollector(self.cfg, self.client, self.repo, tracker=tracker)
                 effective_levels = degree_levels or list((src.get("mentorships") or {}).get("degree_levels") or []) or None
                 self._run_stage(
                     "student_publications",
@@ -197,6 +239,15 @@ class FacultyPipeline:
 
             summary["database_counts"] = self.repo.summary_counts()
             summary["cache_stats"] = self.cache.stats()
+            summary["quota_stats"] = self.client.quota_guard.stats()
+            warnings_summary = tracker.emit_warnings(to_stderr=True)
+            summary["not_collected"] = warnings_summary
+            summary["warnings"] = warnings_summary["messages"]
             return summary
+        except Exception:
+            run_status = "failed"
+            raise
         finally:
+            tracker.finish(run_status=run_status)
             self.client.close()
+            checkpoint_wal(self.cfg.paths.database)

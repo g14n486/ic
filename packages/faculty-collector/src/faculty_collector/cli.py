@@ -33,6 +33,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--skip-jupiterweb", action="store_true", help="Skip JúpiterWeb disciplines.")
     parser.add_argument("--skip-janus", action="store_true", help="Skip Janus postgraduate disciplines.")
     parser.add_argument("--max-pub-authors", type=int, default=None, help="Cap faculty queried in OpenAlex.")
+    parser.add_argument("--recollect-all", action="store_true", help="Force re-collection even for targets already marked collected.")
     return parser
 
 
@@ -61,6 +62,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             skip_jupiterweb=args.skip_jupiterweb,
             skip_janus=args.skip_janus,
             max_publication_authors=args.max_pub_authors,
+            recollect_all=args.recollect_all,
         )
         summary["log_file"] = str(log_file)
         print(json.dumps(summary, indent=2, ensure_ascii=False))
