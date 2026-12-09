@@ -13,12 +13,22 @@ faculty_overrides = "faculty_overrides.toml"
 
 [http]
 user_agent = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36"
-timeout_seconds = 20
-max_retries = 3
-retry_backoff_seconds = 1.5
+timeout_seconds = 15
+connect_timeout_seconds = 5.0
+read_timeout_seconds = 15.0
+max_retries = 1
+retry_backoff_seconds = 0.5
 request_delay_seconds = 0.25
 cache_ttl_hours = 168
+max_cache_body_bytes = 1500000
+safety_reserve_remaining = 5
+max_requests_per_source = 0
 mailto = "pesquisa-fea@usp.br"
+
+[entity_resolution]
+fuzzy_threshold = 0.85
+runner_up_margin = 0.10
+year_window = 10
 
 [faculty.search]
 unidade_sigla = "FEA"
@@ -71,8 +81,8 @@ extra_codes = []
 
 [faculty.sources.janus]
 base_url = "https://uspdigital.usp.br/janus"
-catalog_url = "https://uspdigital.usp.br/janus/catalogoDisciplinasInicial"
-offerings_url = "https://uspdigital.usp.br/janus/disciplinasOferecidasInicial"
+catalog_url = "https://uspdigital.usp.br/janus/catalogoDisciplinas"
+offerings_url = "https://uspdigital.usp.br/janus/disciplinasOferecidas.jsf"
 area_codes = ["12131", "12133", "12134"]
 prefixes = ["EAE5", "EAE6", "ECO5"]
 max_disciplinas = 120
@@ -146,9 +156,17 @@ priority = 10
 enabled = true
 priority = 15
 
+[publications.sources.crossref_title]
+enabled = true
+priority = 18
+
 [publications.sources.crossref]
 enabled = true
 priority = 20
+
+[publications.sources.scielo]
+enabled = true
+priority = 22
 
 [publications.sources.usp_bdpi]
 enabled = true
@@ -158,6 +176,10 @@ priority = 25
 enabled = true
 priority = 30
 min_title_similarity = 0.88
+
+[publications.sources.repec]
+enabled = true
+priority = 32
 
 [publications.sources.semantic_scholar]
 enabled = true
@@ -170,6 +192,18 @@ priority = 40
 [publications.sources.core]
 enabled = true
 priority = 45
+
+[publications.sources.doab]
+enabled = true
+priority = 48
+
+[publications.sources.google_books]
+enabled = true
+priority = 50
+
+[publications.sources.open_library]
+enabled = true
+priority = 55
 
 [publications.sources.web_scraper]
 enabled = true

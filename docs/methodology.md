@@ -16,7 +16,7 @@ Para evitar viés de seleção (*cherry-picking*), a amostra é construída **ex
 2. **Mitigação do viés de sobrevivência:** inclusão sistemática de:
    - galerias de chefes e vice-chefes históricos do departamento (`chefes_historicos`);
    - responsáveis e ministrantes históricos por disciplinas no **JúpiterWeb** (`verdis=1..N`, `extra_codes` e turmas) e no **Janus** (pós-graduação).
-   *(Consequentemente, docentes legítimos de Economia que já não possuem página pessoal ativa no Portal FEA-USP — como professores aposentados ou históricos recuperados via JúpiterWeb/Janus/Chefias, ou representantes sem ficha individual no Conselho — aparecem em `faculty` com `profile_url = NULL` e `departamento = 'Economia'`; por exemplo, **Milton de Abreu Campanario** foi recuperado como docente responsável por disciplinas `EAE0115`/`EAE0510` no JúpiterWeb e posteriormente enriquecido no OpenAlex `A5067859558`).*
+   *(Consequentemente, docentes legítimos de Economia que já não possuem página pessoal ativa no Portal FEA-USP — como professores aposentados ou históricos recuperados via JúpiterWeb/Janus/Chefias, ou representantes sem ficha individual no Conselho — aparecem em `persons` com vínculo em `affiliations` e `fea_profile` opcional em `person_web_links`; por exemplo, **Milton de Abreu Campanario** foi recuperado como docente responsável por disciplinas `EAE0115`/`EAE0510` no JúpiterWeb e posteriormente enriquecido no OpenAlex `A5067859558`).*
 3. **Filtro neutro:** nenhuma exclusão manual por produtividade, linha de pesquisa, idioma ou disponibilidade de texto completo. O parâmetro `servidores_nome_filtro` permanece vazio (`""`) nas coletas de produção científica.
 
 ---
@@ -27,8 +27,9 @@ A coleta é dividida em dois estágios sequenciais e desacoplados:
 
 | Estágio | Pacote / CLI | Fontes | Escopo Extraído |
 |---|---|---|---|
-| **Estágio 1** | `faculty-collector` (`collect-faculty`) | Portal FEA-USP (diretório/perfis e chefias históricas), JúpiterWeb, Janus, ORCID Public API (identidades, links e obras), BDPI/USP, OpenAlex (perfis, obras e artigos pós-formação de alunos) e orientações (`teses.usp.br`, CAPES, `bdta.abcd.usp.br`) | Coleta separada por tipo de informação: corpo docente, chefias datadas, disciplinas/turmas, identidades, obras docentes, teses/TCCs orientados e artigos subsequentes de ex-alunos |
-| **Estágio 2** | `publication-collector` (`collect-publications`) | OpenAlex, Unpaywall, Crossref, BDPI/USP, CAPES, Semantic Scholar, OpenAIRE, CORE e Web Scraper/Playwright | Textos completos (PDF, XML, HTML), abstracts, status de acesso aberto e proveniência |
+| **Estágio 1** | `faculty-collector` (`collect-faculty`) | Portal FEA-USP, ORCID Public API (identidades, `/educations`, `/employments`, `/fundings`, obras), OpenAlex (perfis com `h_index`/`i10_index`/`2yr_mean_citedness`, obras em lote e teses/artigos), BDPI/USP (com *circuit breaker*), JúpiterWeb (`obterTurma` + `course_offering_sessions`), Janus (sessão JSF com *warmup*) e orientações (`teses.usp.br`, CAPES 1987+, `bdta.abcd.usp.br`) | Corpo docente em `persons`/`affiliations`, formação, vínculos, disciplinas/turmas/horários, catálogo em `works`, teses/TCCs em `theses`/`thesis_advisors`, tarefas `collection_tasks` (`not_collected`) |
+| **Estágio 2** | `publication-collector` (`collect-publications`) | OpenAlex (com pre-fetch em lote `\|`), Unpaywall, Crossref Title DOI Resolver, Crossref, SciELO, BDPI/USP, CAPES, RePEc, Semantic Scholar, OpenAIRE, CORE, DOAB, Google Books, Open Library e Web Scraper/Playwright | Textos completos em `work_files`, DOIs em `external_ids`, descritores atômicos, status derivado em `v_work_retrieval_status` (`downloaded` / `metadata_only` / `not_collected` / `pending`) |
+| **Estágio 3** | `text-processing` (`process-texts`) | Arquivos locais em `cache/publications/raw/` + tabelas locais Qualis CAPES / Scimago SJR | Extração paralela de *abstract*, `work_keywords`, `work_jel_codes`, contagem em `work_files` e rankings normalizados por periódico em `venue_rankings` |
 
 ### 2.1 Estágio 1 — Docentes, Histórico e Disciplinas (`collect-faculty`)
 
@@ -56,23 +57,23 @@ A coleta do Estágio 1 é estritamente isolada por fonte e separada por **tipo d
 6. **BDPI/USP (`UspBdpiFacultyCollector`) e Orientações FEA-USP (`MentorshipCollector`):**
    - `orcid_works` e `usp_bdpi_publications` complementam o catálogo docente com obras em português ou anteriores a 2000.
    - `MentorshipCollector` coleta teses, dissertações e TCCs orientados por docentes da FEA-USP via `teses.usp.br`, dados abertos da CAPES (1987+) e `bdta.abcd.usp.br` (`graduacao_tcc`), registrando departamento (`Economia`, `Administração`, `Contabilidade e Atuária`, etc.) e `degree_level` na tabela normalizada `mentorship_links`.
-   - Em qualquer estágio de API sujeito a `HTTP 429` (`ApiRateLimitError`), o coletor interrompe o estágio de forma limpa sem gravar erros como dados.
+   - Em qualquer limitação proativa de cota (`ServiceQuotaGuard`), `HTTP 429` (`QuotaExhaustedError`) ou abertura de *circuit breaker* (`HostCircuitOpenError`), o coletor **não dorme** na fila: registra imediatamente os itens remanescentes como `collection_status = 'not_collected'` em `collection_tasks`, avança para a próxima etapa e imprime `[WARNING]` consolidado ao término da execução (permitindo retomada seletiva com `--retry-not-collected` ou reprocessamento integral com `--recollect-all`).
 
 ### 2.2 Estágio 2 — Resolução de Texto Completo (`collect-publications`)
 
 Para reduzir viés de acesso aberto sem perder rigor documental, cada publicação passa por uma arquitetura em duas passagens:
 
-1. **Passagem 1 (APIs Abertas e Repositórios em Ordem de Credibilidade):**
-   - Fontes ordenadas por credibilidade e utilidade para Economia (FEA-USP): `openalex` (10) → `unpaywall` (15) → `crossref` (20) → `usp_bdpi` (25) → `capes` (30) → `semantic_scholar` (35) → `openaire` (40) → `core` (45).
-   - Fontes de baixo retorno ou foco incompatível (`europepmc`, `arxiv`, `openalex_title`) foram removidas do fluxo.
+1. **Passagem 1 (APIs Abertas e Repositórios em Ordem de Credibilidade e Retorno):**
+   - Seleção *fast-first*: obras `is_oa = 1` → com DOI → com OpenAlex ID → mais recentes.
+   - Fontes ordenadas por credibilidade e utilidade: `openalex` (10) → `unpaywall` (15) → `crossref_title` (18) → `crossref` (20) → `scielo` (22) → `usp_bdpi` (25) → `capes` (30, restrito a teses/repositórios) → `repec` (32) → `semantic_scholar` (35) → `openaire` (40) → `core` (45) → `doab` (48) → `google_books` (50) → `open_library` (55).
    - Downloads diretos via `requests` com escalonamento automático para `curl_cffi` diante de bloqueios HTTP (`202/403/406/429/503`) e *circuit breaker* por domínio após falhas consecutivas.
 2. **Passagem 2 (Fallback Sequencial — `web_scraper`, prioridade 90):**
-   - Executada apenas para publicações ainda não resolvidas: heurísticas de URL por editora/OJS → seguimento de *meta-refresh* e links embutidos (`citation_pdf_url`) → *DOI content negotiation* → navegador headless Playwright (que **aborta imediatamente** ao detectar CAPTCHA ou desafio anti-bot, marcando o registro como `metadata_only`).
+   - Executada apenas para publicações ainda não resolvidas (priorizando itens que já possuem *landing URLs* descobertas): heurísticas de URL por editora/OJS → extração de `<meta>` tags e JSON-LD (mantida mesmo em páginas sob paywall) → seguimento de *meta-refresh* e links embutidos (`citation_pdf_url`) → *DOI content negotiation* → navegador headless Playwright (que **aborta imediatamente** ao detectar CAPTCHA ou desafio anti-bot).
 3. **Validação Anti-Stub (`validation.py`):**
    - Rejeita PDFs corrompidos ou menores que 4 KB, páginas de paywall ("Purchase PDF", "Sign in to access") e corpos HTML/XML/TXT com menos de **250 palavras**, evitando que páginas de erro ou resumos curtos contaminem o diretório `raw/`.
 4. **Proveniência e Controle de Falsos Positivos:**
    - Fontes de maior prioridade definem `abstract`, `language`, `is_oa` e `oa_status`; fontes subsequentes preenchem apenas lacunas ausentes e registram a origem exata em `abstract_source`, `download_source`, `download_method` e `metadata_sources` (enquanto os JSONs brutos completos de bibliografia e proveniência são cacheados em `cache/publications/metadata/<id>.json`).
-   - Registros recebem `consistency_score` numérico em `[-1.0, 1.0]` e `quality_flags` para auditoria (ver [consistency_score.md](consistency_score.md) e [reliability_audit.md](reliability_audit.md)). No Estágio 2, respostas `HTTP 429` desabilitam a fonte afetada para os itens restantes sem marcar a obra como `metadata_only` nem gravar mensagens de erro de limite de API como dados.
+   - Pontuações de consistência e completude são mantidas como inteiros exatos (`*_bps` e `*_milli`, ver [consistency_score.md](consistency_score.md) e [reliability_audit.md](reliability_audit.md)). No Estágio 2, respostas `HTTP 429` ou falhas de conexão desabilitam a fonte afetada apenas para os itens futuros aplicáveis sem dormir; os itens cuja consulta aplicável foi pulada recebem `collection_status = 'not_collected'` em `collection_tasks` (sem contaminar obras resolvidas com sucesso ou páginas sob *paywall* legítimo).
 
 ### 2.3 Catálogo Completo de Fontes e Pontos de Acesso
 
@@ -97,16 +98,22 @@ Para reduzir viés de acesso aberto sem perder rigor documental, cada publicaç�
 |---|---|---|---|
 | 1 | `openalex` (`10`) | `https://api.openalex.org/works/{id}` ou `/works/https://doi.org/{doi}` | `external_id` / `doi` |
 | 2 | `unpaywall` (`15`) | `https://api.unpaywall.org/v2/{doi}` | `doi` + `mailto` |
-| 3 | `crossref` (`20`) | `https://api.crossref.org/works/{doi}` | `doi` |
-| 4 | `usp_bdpi` (`25`) | `https://repositorio.usp.br/result.php` | `doi` ou título normalizado ($\ge 0{,}90$) |
-| 5 | `capes` (`30`) | `https://dadosabertos.capes.gov.br/api/3/action/package_search` + datasets CSV CKAN | título normalizado ($\ge 0{,}88$) + autor |
-| 6 | `semantic_scholar` (`35`) | `https://api.semanticscholar.org/graph/v1/paper/DOI:{doi}` e `/paper/search` | `doi` ou título ($\ge 0{,}92$) + ano + autor |
-| 7 | `openaire` (`40`) | `https://api.openaire.eu/search/publications` | `doi` |
-| 8 | `core` (`45`) | `https://api.core.ac.uk/v3/search/works` | `doi` |
-| 9 | `web_scraper` (`90`, fallback) | URLs de landing/editoras, `https://doi.org/{doi}`, Playwright headless | `url` / `doi` / *landings* descobertas |
+| 3 | `crossref_title` (`18`) | `https://api.crossref.org/works?query.bibliographic=...` | título ($\ge 0{,}92$) + autor + ano ($\pm 1$) quando sem DOI |
+| 4 | `crossref` (`20`) | `https://api.crossref.org/works/{doi}` | `doi` |
+| 5 | `scielo` (`22`) | `https://articlemeta.scielo.org/api/v1/article/` | `10.1590/` DOI ou PID SciELO |
+| 6 | `usp_bdpi` (`25`) | `https://repositorio.usp.br/result.php` | `doi` ou título normalizado ($\ge 0{,}90$) |
+| 7 | `capes` (`30`) | `https://dadosabertos.capes.gov.br/api/3/action/package_search` + datasets CSV CKAN | título normalizado ($\ge 0{,}88$) + autor *(teses/repositórios)* |
+| 8 | `repec` (`32`) | `https://econpapers.repec.org/scripts/search.pf` | título ($\ge 0{,}90$) *(working papers / ANPEC)* |
+| 9 | `semantic_scholar` (`35`) | `https://api.semanticscholar.org/graph/v1/paper/DOI:{doi}` e `/paper/search` | `doi` ou título ($\ge 0{,}92$) + ano + autor |
+| 10 | `openaire` (`40`) | `https://api.openaire.eu/search/publications` | `doi` |
+| 11 | `core` (`45`) | `https://api.core.ac.uk/v3/search/works` | `doi` |
+| 12 | `doab` (`48`) | `https://directory.doabooks.org/rest/search` | DOI ou título + autor *(livros/capítulos)* |
+| 13 | `google_books` (`50`) | `https://www.googleapis.com/books/v1/volumes` | título ($\ge 0{,}85$) + autor *(livros/capítulos)* |
+| 14 | `open_library` (`55`) | `https://openlibrary.org/search.json` e `/works/{key}.json` | título ($\ge 0{,}85$) + autor *(livros/capítulos)* |
+| 15 | `web_scraper` (`90`, fallback) | URLs de landing/editoras, `https://doi.org/{doi}`, Playwright headless | `url` / `doi` / *landings* descobertas |
 
 > [!NOTE]
-> - **Google Scholar e RePEc:** atualmente **não** são consultados por busca direta de nome (Google Scholar bloqueia raspagem automatizada com anti-bot/CAPTCHA; o endpoint legado de busca do RePEc apresenta instabilidade/*timeout*). Links do Scholar, RePEc e sites pessoais (`website_url`) entram em `faculty` sempre que constam nos cards/perfis do Portal FEA-USP ou nos `researcher-urls` do perfil público no ORCID (`pub.orcid.org/v3.0/{orcid}/person`).
+> - **Google Scholar e Lattes:** Google Scholar bloqueia raspagem automatizada com anti-bot/CAPTCHA; seus links (assim como `repec_url` e `lattes_url`) entram em `faculty` quando constam nos perfis do Portal FEA-USP ou nos `researcher-urls` do ORCID (`pub.orcid.org/v3.0/{orcid}/person`), enquanto o RePEc/EconPapers atua no Estágio 2 para metadados e PDFs de *working papers*.
 > - **OpenAlex (`api_key`):** consultas sem chave usam o orçamento diário compartilhado por IP (sujeito a `HTTP 429`). Configure uma chave gratuita em `[faculty.sources.openalex].api_key` no [config.toml](../config.toml) ou na variável de ambiente `OPENALEX_API_KEY`.
 
 ---
@@ -125,24 +132,23 @@ Nomes brasileiros apresentam variações frequentes entre bases administrativas 
 
 ---
 
-## 4. Modelagem e Consolidação do Banco SQLite
+## 4. Modelagem e Normalização do Banco SQLite (`STRICT`)
 
-O banco [fea_usp_docentes.sqlite](../data/fea_usp_docentes.sqlite) foi consolidado em **5 tabelas** (sem views nem triggers em SQL, mantendo toda a lógica de negócio testável em Python):
+O banco [fea_usp_docentes.sqlite](../data/fea_usp_docentes.sqlite) foi normalizado de 5 tabelas legadas para **53 tabelas SQLite `STRICT`** (39 tabelas centrais + 14 tabelas de referência) e **4 visões SQL**, seguindo estritamente Elmasri & Navathe (1FN–BCNF, zero colunas `REAL`/`FLOAT`, FKs com `ON DELETE` explícito e índices). Veja a especificação completa em [data_model.md](data_model.md) e o histórico empírico da migração em [engineering_audit_log.md](engineering_audit_log.md).
 
-1. **`faculty`:** 1 registro canônico por pesquisador (`normalized_name` único), URLs tipadas consolidadas (`profile_url`, `website_url`, `lattes_url`, `orcid_url`, `google_scholar_url`, `repec_url`), atributos OpenAlex em colunas planas (`openalex_id`, `awards_count`, `display_name_alternatives` delimitado por `; `, `primary_topic`, `primary_field`, `primary_domain`, `topics_summary`) e `consistency_score` em `[-1.0, 1.0]`.
-2. **`historical_records`:** tabela em formato *long* (`UNIQUE(faculty_id, source_name, record_type, source_url, date)`), onde intervalos de anos (ex.: chefias `1998-2002` ou disciplinas ativas) são expandidos em observações anuais (`expand_date_range`) e métricas anuais do OpenAlex (`works_count`, `oa_works_count`, `cited_by_count`) permitem séries em painel por docente-ano.
-3. **`disciplines`:** catálogo versionado `(code, version)` com `level` (`graduacao` ou `pos_graduacao`), datas de ativação/desativação, créditos, ementa, programa, avaliação e bibliografia.
-4. **`publications`:** tabela única de obras (`dedup_key` único), estritamente sobre a obra em si (`is_faculty_work`, `faculty_id` apenas para autoria docente), classificação determinística em 12 categorias (`classify_publication_category`), campos bibliográficos planos (`volume`, `issue`, `first_page`, `last_page`), `consistency_score` em `[-1.0, 1.0]`, status de download, hash SHA-256 e proveniência (`metadata_sources`).
-5. **`mentorship_links`:** tabela normalizada de relações orientador ↔ orientando (`UNIQUE(publication_id, mentor_faculty_id, student_normalized_name, degree_level, relation_type)`), preservando múltiplos orientadores/coorientadores, múltiplos graus (graduação TCC, mestrado, doutorado), ex-alunos que se tornaram docentes (`student_faculty_id`), flag `is_mentor_coauthored` e pontuação própria `consistency_score`. Ver [architecture.md](architecture.md) para detalhes sobre prevenção de fan-out em consultas SQL.
+1. **Superclasse EER (`entities`) e Subclasses (`persons`, `organizations`, `venues`, `works`, `theses`):** identidades numéricas desacopladas de nomes.
+2. **Resolução multi-API em cascata:** `name_variants` (`UNIQUE (entity_id, normalized_name)`), `external_ids`, `entity_merges` e fila `match_reviews` / `match_review_candidates` gerenciada pela CLI `review-matches`.
+3. **Relações atômicas e séries temporais:** `affiliations`, `person_degrees`, `person_fundings`, `person_web_links`, `person_yearly_metrics`, `work_authorships`, `thesis_advisors`, `work_keywords`, `work_jel_codes`, `work_sdgs`, `work_research_topics`, `work_grants`, `work_references`, `work_files`, `venue_rankings`, `courses`, `course_versions`, `course_offerings`, `course_offering_sessions`.
+4. **Visões analíticas e rastreamento:** `v_entity_display_names`, `v_latest_collection_status`, `v_work_retrieval_status`, `v_student_subsequent_works` + `collection_runs` / `collection_tasks`. Ver [architecture.md](architecture.md) e [queries.py](../packages/academic-core/src/academic_core/queries.py) para prevenção de *fan-out* via CTEs.
 
 ---
 
 ## 5. Rastreabilidade de Erros e Reprodutibilidade
 
-- **Cache HTTP e JSON auditável:** todas as respostas GET/POST do Estágio 1 são persistidas em `cache/http_cache.sqlite` com código HTTP, timestamp e TTL configurável, permitindo reexecuções determinísticas sem tráfego redundante. Os JSONs brutos extraídos (links/tópicos por docente e bibliografia/proveniência do Estágio 2) ficam cacheados em `cache/faculty/<id>.json` e `cache/publications/metadata/<id>.json` enquanto o banco relacional armazena exclusivamente colunas planas consolidadas.
-- **Logs estruturados:** cada execução grava log completo em nível `DEBUG` em `logs/<coletor>_YYYYMMDD_HHMMSS.log`, registrando falhas de parse (com URL/código/versão afetados), bloqueios HTTP e tempo decorrido por estágio (`stage_timings_seconds`).
-- **Idempotência:** todos os repositórios utilizam `ON CONFLICT DO UPDATE` / `INSERT OR IGNORE` não-destrutivos; reexecuções atualizam métricas sem perder dados enriquecidos anteriormente.
-- **Verificação automatizada:** suíte offline em `tests/` (43 testes unitários e de integração) cobrindo normalização de nomes, migrações de schema, classificadores, coletores com respostas simuladas, validação anti-stub, auditoria (`academic_core.audit`) e pipeline ponta a ponta. Consulte também [reliability_audit.md](reliability_audit.md).
+- **Cache HTTP limitado e JSON auditável:** respostas GET/POST leves (`<= 1,5 MB`) ficam persistidas em `cache/http_cache.sqlite` com código HTTP, timestamp e TTL configurável, enquanto CSVs anuais da CAPES de 10–99 MB são baixados diretamente em *streaming* (`capes_catalog.py`) para `cache/publications/capes/`. Os JSONs brutos de metadados do Estágio 2 ficam em `cache/publications/metadata/<work_id>.json`.
+- **Logs estruturados e aviso final `not_collected`:** cada execução grava log completo em nível `DEBUG` em `logs/<coletor>_YYYYMMDD_HHMMSS.log`, persiste itens pulados/bloqueados em `collection_tasks` (`not_collected`) e emite resumo `[WARNING]` em `stderr`.
+- **Idempotência:** todos os repositórios utilizam `ON CONFLICT DO UPDATE` / `INSERT OR IGNORE` não-destrutivos e respeitam `v_latest_collection_status` com TTL para retomada incremental rápida.
+- **Verificação automatizada:** suíte offline em `tests/` (73 testes unitários, de esquema `STRICT`, resolução em cascata 4 passos, consultas CTE sem *fan-out*, limites de cota/`not_collected`, pipeline ponta a ponta e fronteiras AST) com zero erros em `pytest`, `ruff` e `mypy`. Consulte também [consistency_score.md](consistency_score.md) e [reliability_audit.md](reliability_audit.md).
 
 ---
 

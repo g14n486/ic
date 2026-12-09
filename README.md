@@ -10,20 +10,25 @@ Modular Python `uv` workspace monorepo for collecting, archiving, processing, an
 ├── config.toml                     # Single shared pipeline configuration
 ├── faculty_overrides.toml          # Curated cross-source aliases and deterministic API ID pins
 ├── docs/
+│   ├── master_plan_and_context.md  # Master context & optimization audit notes
+│   ├── data_model.md               # Simplified 13-table STRICT relational model, 3 views & provenance
+│   ├── engineering_audit_log.md    # Root-cause diagnostics, fail-fast quota tracking & migration audit log
 │   ├── methodology.md              # Academic methodology, neutral sampling, sources & limitations
-│   ├── reliability_audit.md        # Credibility order, false-positive guards, audit report & SQL filters
-│   └── architecture.md             # Data flow, SQLite schema, and extension guide
+│   ├── reliability_audit.md        # Credibility order, false-positive guards, audit & SQL filters
+│   ├── consistency_score.md        # Consistency [-1, 1] & completeness [0, 1] formulas & control metrics
+│   └── architecture.md             # Data flow, SQLite WAL STRICT schema, package boundaries & extension guide
 ├── packages/
-│   ├── academic-core/              # Shared config, logging, text/DOI/date normalization, SQLite schema, HTTP cache
-│   ├── faculty-collector/          # Stage 1: FEA portal, JúpiterWeb, Janus, OpenAlex
-│   └── publication-collector/      # Stage 2: Multi-source full-text resolver, anti-stub validator, DOI archiver
-├── tests/                          # Fast, offline unit & pipeline tests
+│   ├── academic-core/              # 13-table STRICT schema, PersonResolver, provenance, QuotaGuard, Tracker, CAPES
+│   ├── faculty-collector/          # Stage 1: FEA portal, ORCID, OpenAlex (batched), BDPI, JúpiterWeb, Janus, mentorships
+│   ├── publication-collector/      # Stage 2: 15-source full-text resolver, batch OpenAlex prefetch, per-work skipped_sources
+│   └── text-processing/            # Stage 3: Parallel PDF/HTML/XML/TXT extraction + Qualis/SJR enrichment on venues
+├── tests/                          # Fast, offline unit, pipeline & AST boundary tests
 ├── cache/                          # Runtime HTTP cache & raw downloaded files (gitignored)
 ├── data/                           # Unified SQLite DB (gitignored)
 └── logs/                           # Timestamped DEBUG logs (gitignored)
 ```
 
-Future analysis stages plug directly into `packages/*` and share `academic-core` and `data/fea_usp_docentes.sqlite`.
+Future empirical analysis stages plug into `packages/*`, sharing `academic-core` and `data/fea_usp_docentes.sqlite` under strict unidirectional layer boundaries.
 
 ## Quick Start (`uv`)
 
@@ -35,20 +40,26 @@ uv sync
 uv sync --extra browser
 uv run playwright install chromium
 
-# Stage 1 — Collect faculty, disciplines (grad + postgrad), institutional history, and OpenAlex works
+# Stage 1 — Collect faculty, ORCID career, OpenAlex bibliometrics/works, disciplines, and mentorships
 uv run collect-faculty
 uv run collect-faculty --departamento-slug administracao --departamento-nome Administração --prefixo-jupiter EAD
 uv run collect-faculty --nome-filtro "Azzoni" --skip-janus
+uv run collect-faculty --recollect-all
 
-# Stage 2 — Resolve and download full-text publications (PDF/XML/HTML) by DOI
+# Stage 2 — Resolve DOIs, enrich metadata/books, and download full-text publications (PDF/XML/HTML)
 uv run collect-publications --list-sources
 uv run collect-publications --min-year 2024 --limit 50
+uv run collect-publications --retry-not-collected --no-playwright
 uv run collect-publications --retry-metadata-only --no-playwright
-uv run collect-publications --docente "Azzoni" --only-sources openalex,unpaywall,capes
+uv run collect-publications --docente "Azzoni" --only-sources openalex,unpaywall,scielo,capes
+
+# Stage 3 — Extract abstracts/keywords/JEL from archived files and apply Qualis/SJR rankings
+uv run process-texts --workers 4
+uv run process-texts --workers 4 --qualis-csv path/to/qualis.csv --sjr-csv path/to/sjr.csv
 
 # Run tests and linters
 uv run pytest
-uv run ruff check packages tests
+uv run ruff check --ignore E501 packages tests
 ```
 
-See [docs/methodology.md](docs/methodology.md) for the academic justification, neutral sampling design, data extraction mechanics, and limitations, [docs/reliability_audit.md](docs/reliability_audit.md) for source credibility ranking, false-positive audit results, and SQL filtering recipes, and [docs/architecture.md](docs/architecture.md) for the database schema and extension guide.
+See [docs/data_model.md](docs/data_model.md) for the 13-table `STRICT` schema, analytical views (`v_faculty_works`, `v_mentorships`, `v_faculty_summary`), and 3-layer source provenance model, [docs/engineering_audit_log.md](docs/engineering_audit_log.md) for performance diagnostics, [docs/methodology.md](docs/methodology.md) for extraction mechanics, [docs/consistency_score.md](docs/consistency_score.md) for consistency and completeness scoring formulas, [docs/reliability_audit.md](docs/reliability_audit.md) for source credibility ranking and SQL filtering recipes, and [docs/architecture.md](docs/architecture.md) for package boundaries and extension guide.
