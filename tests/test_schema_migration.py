@@ -41,3 +41,35 @@ def test_database_with_json_columns_is_detected_as_json_v13(tmp_path):
 
     assert has_json_v13_schema(db_path)
     assert not has_v53_schema(db_path)
+
+
+def test_claim_unique_id_returns_each_value_only_once():
+    from academic_core.schema_migration.from_v53._shared import claim_unique_id
+
+    claimed: set[str] = set()
+    assert claim_unique_id("10.1/abc", claimed) == "10.1/abc"
+    assert claim_unique_id("10.1/abc", claimed) is None
+    assert claim_unique_id(None, claimed) is None
+    assert claim_unique_id("", claimed) is None
+
+
+def test_bps_to_score_is_clamped_and_rounded():
+    from academic_core.schema_migration.from_v53._shared import bps_to_score
+
+    assert bps_to_score(5000) == 0.5
+    assert bps_to_score(12345) == 1.0
+    assert bps_to_score(-20000) == -1.0
+    assert bps_to_score(3333) == 0.3333
+
+
+def test_first_id_per_provider_keeps_the_best_ranked_id():
+    from academic_core.schema_migration.from_v53._shared import first_id_per_provider
+
+    conn = sqlite3.connect(":memory:")
+    conn.row_factory = sqlite3.Row
+    rows = conn.execute(
+        "SELECT 'orcid' AS provider_code, '0000-1' AS external_id UNION ALL "
+        "SELECT 'orcid', '0000-2' UNION ALL SELECT 'doi', '10.1/x'"
+    ).fetchall()
+
+    assert first_id_per_provider(rows) == {"orcid": "0000-1", "doi": "10.1/x"}

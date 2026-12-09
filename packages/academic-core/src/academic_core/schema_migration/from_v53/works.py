@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import sqlite3
 from collections import defaultdict
+from dataclasses import dataclass
+from typing import Any
 
 from ...provenance import (
     merge_consolidated_terms,
@@ -14,210 +16,229 @@ from ...text import (
     extract_publication_year,
     normalize_ascii,
 )
-from ._shared import split_primary_and_extras
+from ._shared import bps_to_score, claim_unique_id, first_id_per_provider, group_rows_by
 
 
-def migrate_works(src: sqlite3.Connection, dst: sqlite3.Connection) -> int:
-    ext_by_work: dict[int, list[sqlite3.Row]] = defaultdict(list)
-    for row in src.execute(
-        """
-        SELECT entity_id, provider_code, external_id, source_system_code
-        FROM external_ids
-        WHERE entity_type_code = 'work'
-        ORDER BY is_verified DESC, match_confidence_bps DESC, first_seen_at ASC, external_id ASC
-        """
-    ).fetchall():
-        ext_by_work[int(row["entity_id"])].append(row)
+@dataclass(frozen=True)
+class _WorkLookups:
+    external_ids: dict[int, list[sqlite3.Row]]
+    canonical_titles: dict[int, sqlite3.Row]
+    keywords: dict[int, list[str]]
+    jel_codes: dict[int, list[str]]
+    topics: dict[int, list[str]]
+    sdgs: dict[int, list[str]]
+    grants: dict[int, list[str]]
+    references: dict[int, list[str]]
+    latest_metrics: dict[int, sqlite3.Row]
+    theses: dict[int, sqlite3.Row]
+    retrieval_status: dict[int, str]
 
-    canon_by_work: dict[int, sqlite3.Row] = {}
-    for row in src.execute(
-        """
-        SELECT nv.entity_id, nv.raw_name, nv.normalized_name
-        FROM name_variants nv
-        JOIN works w ON w.work_id = nv.entity_id
-        WHERE nv.is_canonical = 1
-        """
-    ).fetchall():
-        canon_by_work[int(row["entity_id"])] = row
 
-    kw_by_work: dict[int, list[str]] = defaultdict(list)
-    kw_src_by_work: dict[int, str] = {}
-    for row in src.execute("SELECT work_id, raw_keyword, source_system_code FROM work_keywords ORDER BY rowid").fetchall():
-        wid = int(row["work_id"])
-        kw_by_work[wid].append(str(row["raw_keyword"]))
-        kw_src_by_work.setdefault(wid, str(row["source_system_code"]))
+@dataclass(frozen=True)
+class _ClaimedWorkIds:
+    dois: set[str]
+    openalex_ids: set[str]
 
-    jel_by_work: dict[int, list[str]] = defaultdict(list)
-    jel_src_by_work: dict[int, str] = {}
-    for row in src.execute("SELECT work_id, jel_code, source_system_code FROM work_jel_codes ORDER BY jel_code").fetchall():
-        wid = int(row["work_id"])
-        jel_by_work[wid].append(str(row["jel_code"]))
-        jel_src_by_work.setdefault(wid, str(row["source_system_code"]))
 
-    topics_by_work: dict[int, list[str]] = defaultdict(list)
-    for row in src.execute(
-        """
-        SELECT wrt.work_id, rt.display_name
-        FROM work_research_topics wrt
-        JOIN research_topics rt ON rt.research_topic_id = wrt.research_topic_id
-        ORDER BY wrt.is_primary DESC, wrt.score_bps DESC
-        """
-    ).fetchall():
-        topics_by_work[int(row["work_id"])].append(str(row["display_name"]))
+def _load_values_by_work(src: sqlite3.Connection, sql: str, work_column: str, value_column: str) -> dict[int, list[str]]:
+    values: dict[int, list[str]] = defaultdict(list)
+    for row in src.execute(sql).fetchall():
+        values[int(row[work_column])].append(str(row[value_column]))
+    return values
 
-    sdgs_by_work: dict[int, list[str]] = defaultdict(list)
-    for row in src.execute("SELECT work_id, sdg_label FROM work_sdgs ORDER BY sdg_label").fetchall():
-        sdgs_by_work[int(row["work_id"])].append(str(row["sdg_label"]))
 
-    grants_by_work: dict[int, list[str]] = defaultdict(list)
+def _load_external_ids(src: sqlite3.Connection) -> dict[int, list[sqlite3.Row]]:
+    return group_rows_by(
+        src.execute(
+            """
+            SELECT entity_id, provider_code, external_id, source_system_code
+            FROM external_ids
+            WHERE entity_type_code = 'work'
+            ORDER BY is_verified DESC, match_confidence_bps DESC, first_seen_at ASC, external_id ASC
+            """
+        ).fetchall(),
+        "entity_id",
+    )
+
+
+def _load_canonical_titles(src: sqlite3.Connection) -> dict[int, sqlite3.Row]:
+    return {
+        int(row["entity_id"]): row
+        for row in src.execute(
+            """
+            SELECT nv.entity_id, nv.raw_name, nv.normalized_name
+            FROM name_variants nv
+            JOIN works w ON w.work_id = nv.entity_id
+            WHERE nv.is_canonical = 1
+            """
+        ).fetchall()
+    }
+
+
+def _load_grants(src: sqlite3.Connection) -> dict[int, list[str]]:
+    grants: dict[int, list[str]] = defaultdict(list)
     for row in src.execute("SELECT work_id, raw_funder_name, award_number FROM work_grants ORDER BY work_grant_id").fetchall():
         label = f"{row['raw_funder_name']} ({row['award_number']})" if row["award_number"] else str(row["raw_funder_name"])
-        grants_by_work[int(row["work_id"])].append(label)
+        grants[int(row["work_id"])].append(label)
+    return grants
 
-    refs_by_work: dict[int, list[str]] = defaultdict(list)
-    for row in src.execute("SELECT citing_work_id, cited_external_id FROM work_references ORDER BY rowid").fetchall():
-        refs_by_work[int(row["citing_work_id"])].append(str(row["cited_external_id"]))
 
-    metrics_by_work: dict[int, sqlite3.Row] = {}
+def _load_latest_metrics(src: sqlite3.Connection) -> dict[int, sqlite3.Row]:
+    latest: dict[int, sqlite3.Row] = {}
     for row in src.execute(
         "SELECT work_id, cited_by_count, reference_count, fwci_milli FROM work_metric_snapshots ORDER BY observed_date DESC"
     ).fetchall():
-        metrics_by_work.setdefault(int(row["work_id"]), row)
+        latest.setdefault(int(row["work_id"]), row)
+    return latest
 
-    theses_by_work: dict[int, sqlite3.Row] = {
-        int(row["work_id"]): row
-        for row in src.execute("SELECT * FROM theses").fetchall()
-    }
-    status_by_work: dict[int, str] = {
-        int(row["work_id"]): str(row["retrieval_status"])
-        for row in src.execute("SELECT work_id, retrieval_status FROM v_work_retrieval_status").fetchall()
-    }
 
-    works = src.execute(
-        """
-        SELECT w.*, pdn.display_name AS publisher_name
-        FROM works w
-        LEFT JOIN v_entity_display_names pdn ON pdn.entity_id = w.publisher_organization_id
-        ORDER BY w.work_id
-        """
-    ).fetchall()
-
-    used_doi: set[str] = set()
-    used_oa: set[str] = set()
-    for w in works:
-        wid = int(w["work_id"])
-        canon = canon_by_work.get(wid)
-        title = str(canon["raw_name"]) if canon else f"Work {wid}"
-        norm_title = str(canon["normalized_name"]) if canon else normalize_ascii(title)
-
-        primary, extras, ext_sources = split_primary_and_extras(
-            ext_by_work.get(wid, []),
-            {
-                "doi": "dois",
-                "openalex_work": "openalex_ids",
-                "isbn": "isbns",
-                "pmcid": "pmcids",
-                "arxiv": "arxiv_ids",
-                "usp_handle": "usp_handles",
-            },
-        )
-        doi = primary.get("doi")
-        if doi and doi in used_doi:
-            extras.setdefault("dois", []).append(doi)
-            doi = None
-        elif doi:
-            used_doi.add(doi)
-
-        oa_id = primary.get("openalex_work")
-        if oa_id and oa_id in used_oa:
-            extras.setdefault("openalex_ids", []).append(oa_id)
-            oa_id = None
-        elif oa_id:
-            used_oa.add(oa_id)
-
-        if primary.get("arxiv"):
-            extras.setdefault("arxiv_ids", []).insert(0, primary["arxiv"])
-        if primary.get("usp_handle"):
-            extras.setdefault("usp_handles", []).insert(0, primary["usp_handle"])
-
-        th = theses_by_work.get(wid)
-        met = metrics_by_work.get(wid)
-        pub_year = extract_publication_year(w["publication_date"])
-        abstract_source = (
-            str(w["abstract_source_system_code"])
-            if (w["abstract"] and w["abstract_source_system_code"])
-            else None
-        )
-        work_topics = topics_by_work.get(wid, [])
-        work_primary_topic = clean_text(work_topics[0]) or None if work_topics else None
-
-        dst.execute(
+def _load_work_lookups(src: sqlite3.Connection) -> _WorkLookups:
+    return _WorkLookups(
+        external_ids=_load_external_ids(src),
+        canonical_titles=_load_canonical_titles(src),
+        keywords=_load_values_by_work(
+            src, "SELECT work_id, raw_keyword FROM work_keywords ORDER BY rowid", "work_id", "raw_keyword"
+        ),
+        jel_codes=_load_values_by_work(
+            src, "SELECT work_id, jel_code FROM work_jel_codes ORDER BY jel_code", "work_id", "jel_code"
+        ),
+        topics=_load_values_by_work(
+            src,
             """
-            INSERT INTO works (
-                work_id, title, normalized_title, work_type, publication_year, publication_date,
-                language, venue_id, publisher_name, volume, issue, first_page, last_page,
-                doi, openalex_id, isbn, pmcid, arxiv_id, source_url,
-                abstract, abstract_source, tldr, keywords, jel_codes, primary_topic, topics,
-                sdgs, grants, referenced_works, degree_level, program_name, defense_date, page_count,
-                oa_status, oa_version, license_url, cited_by_count, reference_count, fwci,
-                retrieval_status, is_faculty_work, has_doi_resolved_by_title, has_title_match_only,
-                consistency_score, discovery_source, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            SELECT wrt.work_id, rt.display_name
+            FROM work_research_topics wrt
+            JOIN research_topics rt ON rt.research_topic_id = wrt.research_topic_id
+            ORDER BY wrt.is_primary DESC, wrt.score_bps DESC
             """,
-            (
-                wid,
-                title,
-                norm_title,
-                w["work_type_code"],
-                pub_year,
-                w["publication_date"],
-                w["language_code"],
-                w["venue_id"],
-                w["publisher_name"],
-                w["volume"],
-                w["issue"],
-                w["first_page"],
-                w["last_page"],
-                doi,
-                oa_id,
-                primary.get("isbn"),
-                primary.get("pmcid"),
-                primary.get("arxiv"),
-                w["source_url"],
-                w["abstract"],
-                abstract_source,
-                w["tldr"],
-                merge_consolidated_terms(None, kw_by_work.get(wid, [])),
-                merge_consolidated_terms(None, jel_by_work.get(wid, [])),
-                work_primary_topic,
-                merge_consolidated_terms(None, work_topics),
-                merge_consolidated_terms(None, sdgs_by_work.get(wid, [])),
-                merge_consolidated_terms(None, grants_by_work.get(wid, [])),
-                merge_consolidated_terms(
-                    None,
-                    [normalize_openalex_work_ref(ref) for ref in refs_by_work.get(wid, [])],
-                ),
-                th["degree_level_code"] if th else None,
-                th["raw_program_name"] if th else None,
-                th["defense_date"] if th else None,
-                th["page_count"] if th else None,
-                w["oa_status"],
-                w["oa_version"],
-                w["license_url"],
-                int(met["cited_by_count"]) if met else 0,
-                met["reference_count"] if met else None,
-                round(int(met["fwci_milli"]) / 1000.0, 3) if (met and met["fwci_milli"] is not None) else None,
-                status_by_work.get(wid, "pending"),
-                int(w["is_faculty_attributed"]),
-                int(w["has_doi_resolved_by_title"]),
-                int(w["has_title_match_only"]),
-                round(max(-1.0, min(1.0, int(w["consistency_score_bps"]) / 10000.0)), 4),
-                w["discovery_source_system_code"],
-                w["created_at"],
-                w["updated_at"],
-            ),
-        )
+            "work_id",
+            "display_name",
+        ),
+        sdgs=_load_values_by_work(
+            src, "SELECT work_id, sdg_label FROM work_sdgs ORDER BY sdg_label", "work_id", "sdg_label"
+        ),
+        grants=_load_grants(src),
+        references=_load_values_by_work(
+            src,
+            "SELECT citing_work_id, cited_external_id FROM work_references ORDER BY rowid",
+            "citing_work_id",
+            "cited_external_id",
+        ),
+        latest_metrics=_load_latest_metrics(src),
+        theses={int(row["work_id"]): row for row in src.execute("SELECT * FROM theses").fetchall()},
+        retrieval_status={
+            int(row["work_id"]): str(row["retrieval_status"])
+            for row in src.execute("SELECT work_id, retrieval_status FROM v_work_retrieval_status").fetchall()
+        },
+    )
 
+
+def _thesis_columns(thesis: sqlite3.Row | None) -> tuple[Any, ...]:
+    if thesis is None:
+        return (None,) * 4
+    return (
+        thesis["degree_level_code"],
+        thesis["raw_program_name"],
+        thesis["defense_date"],
+        thesis["page_count"],
+    )
+
+
+def _metric_columns(metrics: sqlite3.Row | None) -> tuple[Any, ...]:
+    if metrics is None:
+        return (0, None, None)
+    fwci_milli = metrics["fwci_milli"]
+    return (
+        int(metrics["cited_by_count"]),
+        metrics["reference_count"],
+        round(int(fwci_milli) / 1000.0, 3) if fwci_milli is not None else None,
+    )
+
+
+def _insert_work(
+    dst: sqlite3.Connection,
+    work: sqlite3.Row,
+    lookups: _WorkLookups,
+    claimed: _ClaimedWorkIds,
+) -> None:
+    work_id = int(work["work_id"])
+    canonical = lookups.canonical_titles.get(work_id)
+    title = str(canonical["raw_name"]) if canonical else f"Work {work_id}"
+    normalized_title = str(canonical["normalized_name"]) if canonical else normalize_ascii(title)
+
+    first_ids = first_id_per_provider(lookups.external_ids.get(work_id, []))
+    doi = claim_unique_id(first_ids.get("doi"), claimed.dois)
+    openalex_id = claim_unique_id(first_ids.get("openalex_work"), claimed.openalex_ids)
+
+    abstract_source = (
+        str(work["abstract_source_system_code"])
+        if (work["abstract"] and work["abstract_source_system_code"])
+        else None
+    )
+    topics = lookups.topics.get(work_id, [])
+    primary_topic = clean_text(topics[0]) or None if topics else None
+    references = [normalize_openalex_work_ref(ref) for ref in lookups.references.get(work_id, [])]
+
+    dst.execute(
+        """
+        INSERT INTO works (
+            work_id, title, normalized_title, work_type, publication_year, publication_date,
+            language, venue_id, publisher_name, volume, issue, first_page, last_page,
+            doi, openalex_id, isbn, pmcid, arxiv_id, source_url,
+            abstract, abstract_source, tldr, keywords, jel_codes, primary_topic, topics,
+            sdgs, grants, referenced_works, degree_level, program_name, defense_date, page_count,
+            oa_status, oa_version, license_url, cited_by_count, reference_count, fwci,
+            retrieval_status, is_faculty_work, has_doi_resolved_by_title, has_title_match_only,
+            consistency_score, discovery_source, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            work_id,
+            title,
+            normalized_title,
+            work["work_type_code"],
+            extract_publication_year(work["publication_date"]),
+            work["publication_date"],
+            work["language_code"],
+            work["venue_id"],
+            work["publisher_name"],
+            work["volume"],
+            work["issue"],
+            work["first_page"],
+            work["last_page"],
+            doi,
+            openalex_id,
+            first_ids.get("isbn"),
+            first_ids.get("pmcid"),
+            first_ids.get("arxiv"),
+            work["source_url"],
+            work["abstract"],
+            abstract_source,
+            work["tldr"],
+            merge_consolidated_terms(None, lookups.keywords.get(work_id, [])),
+            merge_consolidated_terms(None, lookups.jel_codes.get(work_id, [])),
+            primary_topic,
+            merge_consolidated_terms(None, topics),
+            merge_consolidated_terms(None, lookups.sdgs.get(work_id, [])),
+            merge_consolidated_terms(None, lookups.grants.get(work_id, [])),
+            merge_consolidated_terms(None, references),
+            *_thesis_columns(lookups.theses.get(work_id)),
+            work["oa_status"],
+            work["oa_version"],
+            work["license_url"],
+            *_metric_columns(lookups.latest_metrics.get(work_id)),
+            lookups.retrieval_status.get(work_id, "pending"),
+            int(work["is_faculty_attributed"]),
+            int(work["has_doi_resolved_by_title"]),
+            int(work["has_title_match_only"]),
+            bps_to_score(int(work["consistency_score_bps"])),
+            work["discovery_source_system_code"],
+            work["created_at"],
+            work["updated_at"],
+        ),
+    )
+
+
+def _copy_authorships(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
     for row in src.execute(
         """
         SELECT authorship_id, work_id, person_id, author_position, is_corresponding,
@@ -227,10 +248,8 @@ def migrate_works(src: sqlite3.Connection, dst: sqlite3.Connection) -> int:
         ORDER BY authorship_id
         """
     ).fetchall():
-        conf = (
-            round(max(-1.0, min(1.0, int(row["match_confidence_bps"]) / 10000.0)), 4)
-            if row["match_confidence_bps"] is not None
-            else None
+        match_confidence = (
+            bps_to_score(int(row["match_confidence_bps"])) if row["match_confidence_bps"] is not None else None
         )
         dst.execute(
             """
@@ -249,11 +268,13 @@ def migrate_works(src: sqlite3.Connection, dst: sqlite3.Connection) -> int:
                 row["normalized_author_name"],
                 row["raw_affiliation"],
                 row["match_method"],
-                conf,
+                match_confidence,
                 row["source_system_code"],
             ),
         )
 
+
+def _copy_thesis_advisors(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
     for row in src.execute(
         """
         SELECT ta.work_id, ta.person_id, ta.advisor_role, ta.match_method, ta.match_confidence_bps,
@@ -276,11 +297,13 @@ def migrate_works(src: sqlite3.Connection, dst: sqlite3.Connection) -> int:
                 row["display_name"],
                 row["normalized_name"],
                 row["match_method"],
-                round(max(-1.0, min(1.0, int(row["match_confidence_bps"]) / 10000.0)), 4),
+                bps_to_score(int(row["match_confidence_bps"])),
                 row["source_system_code"],
             ),
         )
 
+
+def _copy_work_files(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
     for row in src.execute("SELECT * FROM work_files ORDER BY work_file_id").fetchall():
         dst.execute(
             """
@@ -310,6 +333,8 @@ def migrate_works(src: sqlite3.Connection, dst: sqlite3.Connection) -> int:
             ),
         )
 
+
+def _copy_work_source_records(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
     for row in src.execute("SELECT * FROM work_source_records").fetchall():
         dst.execute(
             """
@@ -344,4 +369,25 @@ def migrate_works(src: sqlite3.Connection, dst: sqlite3.Connection) -> int:
                 row["first_seen_at"],
             ),
         )
+
+
+def migrate_works(src: sqlite3.Connection, dst: sqlite3.Connection) -> int:
+    lookups = _load_work_lookups(src)
+    works = src.execute(
+        """
+        SELECT w.*, pdn.display_name AS publisher_name
+        FROM works w
+        LEFT JOIN v_entity_display_names pdn ON pdn.entity_id = w.publisher_organization_id
+        ORDER BY w.work_id
+        """
+    ).fetchall()
+
+    claimed = _ClaimedWorkIds(dois=set(), openalex_ids=set())
+    for work in works:
+        _insert_work(dst, work, lookups, claimed)
+
+    _copy_authorships(src, dst)
+    _copy_thesis_advisors(src, dst)
+    _copy_work_files(src, dst)
+    _copy_work_source_records(src, dst)
     return len(works)
