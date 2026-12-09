@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import sqlite3
 from collections import defaultdict
+from dataclasses import dataclass
 from typing import Any
 
 from ...domain_mappings import (
@@ -19,28 +20,53 @@ from ...text import (
     normalize_name,
     summarize_openalex_topics,
 )
-from ._shared import split_primary_and_extras
+from ._shared import bps_to_score, claim_unique_id, first_id_per_provider, group_rows_by
 
 
-def migrate_persons(src: sqlite3.Connection, dst: sqlite3.Connection, now: str) -> int:
-    ext_by_person: dict[int, list[sqlite3.Row]] = defaultdict(list)
-    for row in src.execute(
-        """
-        SELECT entity_id, provider_code, external_id, source_system_code, match_confidence_bps
-        FROM external_ids
-        WHERE entity_type_code = 'person'
-        ORDER BY is_verified DESC, match_confidence_bps DESC, first_seen_at ASC, external_id ASC
-        """
-    ).fetchall():
-        ext_by_person[int(row["entity_id"])].append(row)
+@dataclass(frozen=True)
+class _PersonLookups:
+    external_ids: dict[int, list[sqlite3.Row]]
+    web_links: dict[int, dict[str, str]]
+    degrees: dict[int, list[dict[str, Any]]]
+    fundings: dict[int, list[dict[str, Any]]]
+    topics: dict[int, list[dict[str, Any]]]
+    latest_metrics: dict[int, sqlite3.Row]
+    affiliations: dict[int, list[sqlite3.Row]]
+    canonical_names: dict[int, sqlite3.Row]
 
-    links_by_person: dict[int, dict[str, str]] = defaultdict(dict)
+
+@dataclass(frozen=True)
+class _ClaimedPersonIds:
+    orcids: set[str]
+    openalex_ids: set[str]
+    lattes_ids: set[str]
+
+
+def _load_external_ids(src: sqlite3.Connection) -> dict[int, list[sqlite3.Row]]:
+    return group_rows_by(
+        src.execute(
+            """
+            SELECT entity_id, provider_code, external_id, source_system_code, match_confidence_bps
+            FROM external_ids
+            WHERE entity_type_code = 'person'
+            ORDER BY is_verified DESC, match_confidence_bps DESC, first_seen_at ASC, external_id ASC
+            """
+        ).fetchall(),
+        "entity_id",
+    )
+
+
+def _load_web_links(src: sqlite3.Connection) -> dict[int, dict[str, str]]:
+    links: dict[int, dict[str, str]] = defaultdict(dict)
     for row in src.execute(
         "SELECT person_id, web_link_type_code, url FROM person_web_links ORDER BY web_link_type_code, url"
     ).fetchall():
-        links_by_person[int(row["person_id"])].setdefault(str(row["web_link_type_code"]), str(row["url"]))
+        links[int(row["person_id"])].setdefault(str(row["web_link_type_code"]), str(row["url"]))
+    return links
 
-    degrees_by_person: dict[int, list[dict[str, Any]]] = defaultdict(list)
+
+def _load_degrees(src: sqlite3.Connection) -> dict[int, list[dict[str, Any]]]:
+    degrees: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for row in src.execute(
         """
         SELECT person_id, degree_level_code, raw_institution_name, degree_title, start_year, end_year, source_system_code
@@ -48,7 +74,7 @@ def migrate_persons(src: sqlite3.Connection, dst: sqlite3.Connection, now: str) 
         ORDER BY person_degree_id
         """
     ).fetchall():
-        degrees_by_person[int(row["person_id"])].append(
+        degrees[int(row["person_id"])].append(
             {
                 "degree_level": row["degree_level_code"],
                 "institution": row["raw_institution_name"],
@@ -58,8 +84,11 @@ def migrate_persons(src: sqlite3.Connection, dst: sqlite3.Connection, now: str) 
                 "source": row["source_system_code"],
             }
         )
+    return degrees
 
-    fundings_by_person: dict[int, list[dict[str, Any]]] = defaultdict(list)
+
+def _load_fundings(src: sqlite3.Connection) -> dict[int, list[dict[str, Any]]]:
+    fundings: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for row in src.execute(
         """
         SELECT person_id, raw_title, raw_organization_name, start_year, end_year, source_system_code
@@ -67,7 +96,7 @@ def migrate_persons(src: sqlite3.Connection, dst: sqlite3.Connection, now: str) 
         ORDER BY person_funding_id
         """
     ).fetchall():
-        fundings_by_person[int(row["person_id"])].append(
+        fundings[int(row["person_id"])].append(
             {
                 "title": row["raw_title"],
                 "organization": row["raw_organization_name"],
@@ -76,8 +105,11 @@ def migrate_persons(src: sqlite3.Connection, dst: sqlite3.Connection, now: str) 
                 "source": row["source_system_code"],
             }
         )
+    return fundings
 
-    topics_by_person: dict[int, list[dict[str, Any]]] = defaultdict(list)
+
+def _load_topics(src: sqlite3.Connection) -> dict[int, list[dict[str, Any]]]:
+    topics: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for row in src.execute(
         """
         SELECT prt.person_id, rt.display_name, rtf.display_name AS field_name,
@@ -89,7 +121,7 @@ def migrate_persons(src: sqlite3.Connection, dst: sqlite3.Connection, now: str) 
         ORDER BY prt.is_primary DESC, prt.work_count DESC
         """
     ).fetchall():
-        topics_by_person[int(row["person_id"])].append(
+        topics[int(row["person_id"])].append(
             {
                 "display_name": row["display_name"],
                 "field": {"display_name": row["field_name"]} if row["field_name"] else None,
@@ -98,8 +130,11 @@ def migrate_persons(src: sqlite3.Connection, dst: sqlite3.Connection, now: str) 
                 "is_primary": bool(row["is_primary"]),
             }
         )
+    return topics
 
-    metrics_by_person: dict[int, sqlite3.Row] = {}
+
+def _load_latest_metrics(src: sqlite3.Connection) -> dict[int, sqlite3.Row]:
+    latest: dict[int, sqlite3.Row] = {}
     for row in src.execute(
         """
         SELECT person_id, works_count, cited_by_count, awards_count, h_index, i10_index, two_year_mean_citedness_milli
@@ -107,181 +142,182 @@ def migrate_persons(src: sqlite3.Connection, dst: sqlite3.Connection, now: str) 
         ORDER BY observed_date DESC
         """
     ).fetchall():
-        metrics_by_person.setdefault(int(row["person_id"]), row)
+        latest.setdefault(int(row["person_id"]), row)
+    return latest
 
-    affs_by_person: dict[int, list[sqlite3.Row]] = defaultdict(list)
-    for row in src.execute(
-        """
-        SELECT a.person_id, a.affiliation_role_code, o.organization_code
-        FROM affiliations a
-        LEFT JOIN organizations o ON o.organization_id = a.organization_id
-        """
-    ).fetchall():
-        affs_by_person[int(row["person_id"])].append(row)
 
-    canon_by_person: dict[int, sqlite3.Row] = {}
-    for row in src.execute(
-        "SELECT entity_id, raw_name, normalized_name, source_system_code FROM name_variants WHERE is_canonical = 1"
-    ).fetchall():
-        canon_by_person[int(row["entity_id"])] = row
-
-    persons = src.execute(
-        """
-        SELECT p.person_id, p.email, p.phone, p.academic_title, p.biography, p.updated_at, e.created_at
-        FROM persons p
-        JOIN entities e ON e.entity_id = p.person_id
-        ORDER BY p.person_id
-        """
-    ).fetchall()
-
-    used_orcid: set[str] = set()
-    used_oa: set[str] = set()
-    used_lattes: set[str] = set()
-
-    for p in persons:
-        pid = int(p["person_id"])
-        canon = canon_by_person.get(pid)
-        full_name = str(canon["raw_name"]) if canon else f"Person {pid}"
-        norm_name = str(canon["normalized_name"]) if canon else normalize_name(full_name)
-        disc_src = str(canon["source_system_code"]) if canon else "fea_portal"
-
-        p_affs = affs_by_person.get(pid, [])
-        non_emp = [a for a in p_affs if a["affiliation_role_code"] != "employment"]
-        is_fea = 0 if (disc_src in ("teses_usp", "capes", "bdta_usp") and not non_emp) else 1
-        is_sr = 1 if any(a["affiliation_role_code"] == "student_representative" for a in p_affs) else 0
-
-        dept_code: str | None = None
-        for a in p_affs:
-            ocode = str(a["organization_code"] or "")
-            if ocode.startswith("usp.fea"):
-                dept_code = ocode
-                if ocode != "usp.fea":
-                    break
-        dept_label = organization_code_to_department_label(dept_code) if dept_code else None
-
-        role_cat: str | None = None
-        for a in non_emp:
-            if a["affiliation_role_code"] != "student_representative":
-                role_cat = affiliation_role_to_category(str(a["affiliation_role_code"]))
-                break
-
-        ext_rows = ext_by_person.get(pid, [])
-        primary, extras, ext_sources = split_primary_and_extras(
-            ext_rows,
-            {"orcid": "orcids", "openalex_author": "openalex_ids", "lattes": "lattes_ids"},
-        )
-        orcid = primary.get("orcid")
-        if orcid and orcid in used_orcid:
-            extras.setdefault("orcids", []).append(orcid)
-            orcid = None
-        elif orcid:
-            used_orcid.add(orcid)
-
-        oa_id = primary.get("openalex_author")
-        if oa_id and oa_id in used_oa:
-            extras.setdefault("openalex_ids", []).append(oa_id)
-            oa_id = None
-        elif oa_id:
-            used_oa.add(oa_id)
-
-        lattes_id = primary.get("lattes")
-        if lattes_id and lattes_id in used_lattes:
-            extras.setdefault("lattes_ids", []).append(lattes_id)
-            lattes_id = None
-        elif lattes_id:
-            used_lattes.add(lattes_id)
-
-        best_bps = max((int(r["match_confidence_bps"]) for r in ext_rows), default=3500)
-        consistency = round(max(-1.0, min(1.0, best_bps / 10000.0)), 4)
-
-        links = links_by_person.get(pid, {})
-        link_cols = consolidate_person_links(links)
-        primary_topic, primary_field, primary_domain, topics_summary = summarize_openalex_topics(
-            topics_by_person.get(pid, [])
-        )
-        educations_summary = merge_consolidated_terms(
-            None,
-            [
-                format_career_item(
-                    deg.get("title") or deg.get("degree_level"),
-                    deg.get("institution"),
-                    deg.get("start_year"),
-                    deg.get("end_year"),
-                )
-                for deg in degrees_by_person.get(pid, [])
-            ],
-        )
-        fundings_summary = merge_consolidated_terms(
-            None,
-            [
-                format_career_item(
-                    fund.get("title"),
-                    fund.get("organization"),
-                    fund.get("start_year"),
-                    fund.get("end_year"),
-                )
-                for fund in fundings_by_person.get(pid, [])
-            ],
-        )
-        met = metrics_by_person.get(pid)
-
-        dst.execute(
+def _load_affiliations(src: sqlite3.Connection) -> dict[int, list[sqlite3.Row]]:
+    return group_rows_by(
+        src.execute(
             """
-            INSERT INTO persons (
-                person_id, full_name, normalized_name, is_fea_faculty, is_student_representative,
-                department, department_code, role_category, academic_title, email, phone, biography,
-                orcid, openalex_id, lattes_id, profile_url, lattes_url, photo_url, website_url,
-                google_scholar_url, repec_url, linkedin_url,
-                primary_topic, primary_field, primary_domain, topics_summary,
-                educations_summary, fundings_summary,
-                works_count, cited_by_count, awards_count, h_index, i10_index,
-                two_year_mean_citedness, consistency_score, discovery_source, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-            """,
-            (
-                pid,
-                full_name,
-                norm_name,
-                is_fea,
-                is_sr,
-                dept_label,
-                dept_code,
-                role_cat,
-                p["academic_title"],
-                p["email"],
-                p["phone"],
-                p["biography"],
-                orcid,
-                oa_id,
-                lattes_id,
-                link_cols.get("profile_url"),
-                link_cols.get("lattes_url"),
-                link_cols.get("photo_url"),
-                link_cols.get("website_url"),
-                link_cols.get("google_scholar_url"),
-                link_cols.get("repec_url"),
-                link_cols.get("linkedin_url"),
-                primary_topic,
-                primary_field,
-                primary_domain,
-                topics_summary,
-                educations_summary,
-                fundings_summary,
-                met["works_count"] if met else None,
-                met["cited_by_count"] if met else None,
-                met["awards_count"] if met else None,
-                met["h_index"] if met else None,
-                met["i10_index"] if met else None,
-                round(int(met["two_year_mean_citedness_milli"]) / 1000.0, 3)
-                if (met and met["two_year_mean_citedness_milli"] is not None)
-                else None,
-                consistency,
-                disc_src,
-                p["created_at"],
-                p["updated_at"],
-            ),
-        )
+            SELECT a.person_id, a.affiliation_role_code, o.organization_code
+            FROM affiliations a
+            LEFT JOIN organizations o ON o.organization_id = a.organization_id
+            """
+        ).fetchall(),
+        "person_id",
+    )
 
+
+def _load_canonical_names(src: sqlite3.Connection) -> dict[int, sqlite3.Row]:
+    return {
+        int(row["entity_id"]): row
+        for row in src.execute(
+            "SELECT entity_id, raw_name, normalized_name, source_system_code FROM name_variants WHERE is_canonical = 1"
+        ).fetchall()
+    }
+
+
+def _load_person_lookups(src: sqlite3.Connection) -> _PersonLookups:
+    return _PersonLookups(
+        external_ids=_load_external_ids(src),
+        web_links=_load_web_links(src),
+        degrees=_load_degrees(src),
+        fundings=_load_fundings(src),
+        topics=_load_topics(src),
+        latest_metrics=_load_latest_metrics(src),
+        affiliations=_load_affiliations(src),
+        canonical_names=_load_canonical_names(src),
+    )
+
+
+def _find_fea_department_code(affiliations: list[sqlite3.Row]) -> str | None:
+    """Pick the FEA organization code, preferring a specific department over the bare `usp.fea`."""
+    department_code: str | None = None
+    for affiliation in affiliations:
+        organization_code = str(affiliation["organization_code"] or "")
+        if organization_code.startswith("usp.fea"):
+            department_code = organization_code
+            if organization_code != "usp.fea":
+                break
+    return department_code
+
+
+def _find_role_category(non_employment_affiliations: list[sqlite3.Row]) -> str | None:
+    for affiliation in non_employment_affiliations:
+        if affiliation["affiliation_role_code"] != "student_representative":
+            return affiliation_role_to_category(str(affiliation["affiliation_role_code"]))
+    return None
+
+
+def _summarize_career_items(items: list[dict[str, Any]], title_keys: tuple[str, ...], organization_key: str) -> str | None:
+    return merge_consolidated_terms(
+        None,
+        [
+            format_career_item(
+                next((item[key] for key in title_keys if item.get(key)), None),
+                item.get(organization_key),
+                item.get("start_year"),
+                item.get("end_year"),
+            )
+            for item in items
+        ],
+    )
+
+
+def _metric_columns(metrics: sqlite3.Row | None) -> tuple[Any, ...]:
+    if metrics is None:
+        return (None,) * 6
+    milli_citedness = metrics["two_year_mean_citedness_milli"]
+    return (
+        metrics["works_count"],
+        metrics["cited_by_count"],
+        metrics["awards_count"],
+        metrics["h_index"],
+        metrics["i10_index"],
+        round(int(milli_citedness) / 1000.0, 3) if milli_citedness is not None else None,
+    )
+
+
+def _insert_person(
+    dst: sqlite3.Connection,
+    person: sqlite3.Row,
+    lookups: _PersonLookups,
+    claimed: _ClaimedPersonIds,
+) -> None:
+    person_id = int(person["person_id"])
+    canonical = lookups.canonical_names.get(person_id)
+    full_name = str(canonical["raw_name"]) if canonical else f"Person {person_id}"
+    normalized_name = str(canonical["normalized_name"]) if canonical else normalize_name(full_name)
+    discovery_source = str(canonical["source_system_code"]) if canonical else "fea_portal"
+
+    affiliations = lookups.affiliations.get(person_id, [])
+    non_employment = [a for a in affiliations if a["affiliation_role_code"] != "employment"]
+    is_external_author_only = discovery_source in ("teses_usp", "capes", "bdta_usp") and not non_employment
+    is_student_representative = any(a["affiliation_role_code"] == "student_representative" for a in affiliations)
+    department_code = _find_fea_department_code(affiliations)
+    department_label = organization_code_to_department_label(department_code) if department_code else None
+
+    external_ids = lookups.external_ids.get(person_id, [])
+    first_ids = first_id_per_provider(external_ids)
+    orcid = claim_unique_id(first_ids.get("orcid"), claimed.orcids)
+    openalex_id = claim_unique_id(first_ids.get("openalex_author"), claimed.openalex_ids)
+    lattes_id = claim_unique_id(first_ids.get("lattes"), claimed.lattes_ids)
+
+    best_match_bps = max((int(r["match_confidence_bps"]) for r in external_ids), default=3500)
+    link_columns = consolidate_person_links(lookups.web_links.get(person_id, {}))
+    primary_topic, primary_field, primary_domain, topics_summary = summarize_openalex_topics(
+        lookups.topics.get(person_id, [])
+    )
+    educations_summary = _summarize_career_items(
+        lookups.degrees.get(person_id, []), ("title", "degree_level"), "institution"
+    )
+    fundings_summary = _summarize_career_items(
+        lookups.fundings.get(person_id, []), ("title",), "organization"
+    )
+
+    dst.execute(
+        """
+        INSERT INTO persons (
+            person_id, full_name, normalized_name, is_fea_faculty, is_student_representative,
+            department, department_code, role_category, academic_title, email, phone, biography,
+            orcid, openalex_id, lattes_id, profile_url, lattes_url, photo_url, website_url,
+            google_scholar_url, repec_url, linkedin_url,
+            primary_topic, primary_field, primary_domain, topics_summary,
+            educations_summary, fundings_summary,
+            works_count, cited_by_count, awards_count, h_index, i10_index,
+            two_year_mean_citedness, consistency_score, discovery_source, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            person_id,
+            full_name,
+            normalized_name,
+            0 if is_external_author_only else 1,
+            1 if is_student_representative else 0,
+            department_label,
+            department_code,
+            _find_role_category(non_employment),
+            person["academic_title"],
+            person["email"],
+            person["phone"],
+            person["biography"],
+            orcid,
+            openalex_id,
+            lattes_id,
+            link_columns.get("profile_url"),
+            link_columns.get("lattes_url"),
+            link_columns.get("photo_url"),
+            link_columns.get("website_url"),
+            link_columns.get("google_scholar_url"),
+            link_columns.get("repec_url"),
+            link_columns.get("linkedin_url"),
+            primary_topic,
+            primary_field,
+            primary_domain,
+            topics_summary,
+            educations_summary,
+            fundings_summary,
+            *_metric_columns(lookups.latest_metrics.get(person_id)),
+            bps_to_score(best_match_bps),
+            discovery_source,
+            person["created_at"],
+            person["updated_at"],
+        ),
+    )
+
+
+def _copy_person_aliases(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
     for row in src.execute(
         """
         SELECT nv.entity_id, nv.raw_name, nv.normalized_name, nv.variant_type_code, nv.source_system_code
@@ -304,6 +340,8 @@ def migrate_persons(src: sqlite3.Connection, dst: sqlite3.Connection, now: str) 
             ),
         )
 
+
+def _copy_person_affiliations(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
     for row in src.execute(
         """
         SELECT a.person_id, o.organization_code, COALESCE(dn.display_name, o.organization_code, 'Unknown') AS org_name,
@@ -334,6 +372,8 @@ def migrate_persons(src: sqlite3.Connection, dst: sqlite3.Connection, now: str) 
             ),
         )
 
+
+def _copy_person_yearly_metrics(src: sqlite3.Connection, dst: sqlite3.Connection) -> None:
     for row in src.execute(
         """
         SELECT person_id, metric_year, works_count, oa_works_count, cited_by_count, source_system_code, observed_at
@@ -357,6 +397,25 @@ def migrate_persons(src: sqlite3.Connection, dst: sqlite3.Connection, now: str) 
             ),
         )
 
+
+def migrate_persons(src: sqlite3.Connection, dst: sqlite3.Connection, now: str) -> int:
+    lookups = _load_person_lookups(src)
+    persons = src.execute(
+        """
+        SELECT p.person_id, p.email, p.phone, p.academic_title, p.biography, p.updated_at, e.created_at
+        FROM persons p
+        JOIN entities e ON e.entity_id = p.person_id
+        ORDER BY p.person_id
+        """
+    ).fetchall()
+
+    claimed = _ClaimedPersonIds(orcids=set(), openalex_ids=set(), lattes_ids=set())
+    for person in persons:
+        _insert_person(dst, person, lookups, claimed)
+
+    _copy_person_aliases(src, dst)
+    _copy_person_affiliations(src, dst)
+    _copy_person_yearly_metrics(src, dst)
     migrate_person_source_records(src, dst, now)
     return len(persons)
 
