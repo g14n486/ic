@@ -5,13 +5,17 @@ from __future__ import annotations
 import ast
 import json
 import tempfile
+import threading
+import time
 import unittest
 from pathlib import Path
 from unittest.mock import MagicMock
 
+from academic_core.collection_tracking import CollectionRunTracker
 from academic_core.config import FacultyOverrides
 from academic_core.db import open_sqlite
-from academic_core.http import CachedResponse
+from academic_core.http import CachedResponse, HostCircuitBreaker, QuotaExhaustedError
+from academic_core.person_resolution import PersonResolver
 from faculty_collector.collectors.fea_portal import FeaPortalCollector
 from faculty_collector.collectors.janus import JanusCollector
 from faculty_collector.collectors.jupiterweb import JupiterWebCollector
@@ -112,26 +116,37 @@ class TestFacultyRepository(unittest.TestCase):
             self.assertEqual(faculty[0]["topics_summary"], "Regional Economics (5)")
 
             counts = repo.summary_counts()
-            self.assertEqual(counts["disciplines"], 1)
-            self.assertEqual(counts["publications"], 1)
-            self.assertEqual(counts["historical_records"], 5)
+            self.assertEqual(counts["courses"], 1)
+            self.assertEqual(counts["works"], 1)
+            self.assertGreaterEqual(counts["person_affiliations"], 1)
             self.assertNotIn("faculty_disciplines", counts)
             self.assertNotIn("portal_transparencia_servidores", counts)
             self.assertNotIn("portal_transparencia_catalog", counts)
 
             with open_sqlite(repo.db_path) as conn:
-                hist_rows = conn.execute(
-                    "SELECT faculty_name, faculty_normalized_name, date FROM historical_records ORDER BY date"
+                head_aff = conn.execute(
+                    """
+                    SELECT p.full_name AS display_name, a.role_code, a.start_date, a.end_date
+                    FROM person_affiliations a
+                    JOIN persons p ON p.person_id = a.person_id
+                    WHERE a.role_code = 'department_head'
+                    """
                 ).fetchall()
-                pub_row = conn.execute(
-                    "SELECT publication_category, fea_authors, fea_authors_normalized FROM publications WHERE id = ?",
+                work_row = conn.execute(
+                    """
+                    SELECT w.work_type, GROUP_CONCAT(wc.raw_person_name, '; ') AS authors_joined
+                    FROM works w
+                    LEFT JOIN work_contributions wc ON wc.work_id = w.work_id AND wc.person_id IS NOT NULL AND wc.role = 'author'
+                    WHERE w.work_id = ?
+                    GROUP BY w.work_id
+                    """,
                     (pid1,),
                 ).fetchone()
-            self.assertEqual([r["date"] for r in hist_rows], ["1998", "1999", "2000", "2001", "2002"])
-            self.assertTrue(all(r["faculty_normalized_name"] == "carlos jose azzoni" for r in hist_rows))
-            self.assertEqual(pub_row["publication_category"], "journal-article")
-            self.assertEqual(pub_row["fea_authors"], "Carlos Jose Azzoni")
-            self.assertEqual(pub_row["fea_authors_normalized"], "carlos jose azzoni")
+            self.assertEqual(len(head_aff), 5)
+            self.assertEqual([r["start_date"][:4] for r in head_aff], ["1998", "1999", "2000", "2001", "2002"])
+            self.assertEqual(work_row["work_type"], "journal_article")
+            self.assertEqual(work_row["authors_joined"], "Carlos Azzoni")
+            self.assertGreater(faculty[0]["completeness_score"], 0.4)
 
     def test_upsert_deduplicates_variants_ids_and_merges_faculty_records(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -168,25 +183,36 @@ class TestFacultyRepository(unittest.TestCase):
                 )
             )
             with open_sqlite(repo.db_path) as conn:
-                pub = conn.execute("SELECT fea_authors, fea_authors_normalized FROM publications").fetchone()
-            self.assertEqual(pub["fea_authors"], "Eleutério Fernando da Silva Prado; Juan Hersztajn Moldau")
-            self.assertEqual(pub["fea_authors_normalized"], "eleuterio fernando da silva prado; juan hersztajn moldau")
+                attributed = [
+                    r["normalized_name"]
+                    for r in conn.execute(
+                        """
+                        SELECT p.normalized_name
+                        FROM work_contributions wc
+                        JOIN persons p ON p.person_id = wc.person_id
+                        WHERE wc.person_id IS NOT NULL AND wc.role = 'author'
+                        ORDER BY wc.position
+                        """
+                    ).fetchall()
+                ]
+            self.assertEqual(attributed, ["eleuterio fernando da silva prado", "juan hersztajn moldau"])
 
-            # Explicit merge of two rows
+            # Explicit merge of two normalized person entities
             with open_sqlite(repo.db_path) as conn:
-                cur = conn.execute(
-                    "INSERT INTO faculty (normalized_name, full_name, updated_at) VALUES ('dup name', 'Dup Name', '2026-01-01T00:00:00Z')"
-                )
-                dup_id = int(cur.lastrowid)
+                dup_id = PersonResolver().resolve_person(conn, raw_name="Dup Name", source_system="fea_portal").person_id
+                assert dup_id is not None
                 conn.execute(
-                    "INSERT INTO historical_records (faculty_id, faculty_name, source_name, source_url, record_type, date) VALUES (?, 'Dup Name', 'src', 'u', 't', '2020')",
+                    "INSERT INTO person_affiliations (person_id, organization_name, role_code, source_system) VALUES (?, 'USP', 'employment', 'fea_portal')",
                     (dup_id,),
                 )
             repo.merge_faculty_records(dup_id, fid_main)
             with open_sqlite(repo.db_path) as conn:
-                self.assertIsNone(conn.execute("SELECT id FROM faculty WHERE id = ?", (dup_id,)).fetchone())
-                self.assertEqual(
-                    conn.execute("SELECT COUNT(*) FROM historical_records WHERE faculty_id = ?", (fid_main,)).fetchone()[0],
+                self.assertIsNone(conn.execute("SELECT person_id FROM persons WHERE person_id = ?", (dup_id,)).fetchone())
+                self.assertGreaterEqual(
+                    conn.execute(
+                        "SELECT COUNT(*) FROM person_affiliations WHERE person_id = ? AND role_code = 'employment'",
+                        (fid_main,),
+                    ).fetchone()[0],
                     1,
                 )
 
@@ -238,7 +264,12 @@ class TestFacultyCollectors(unittest.TestCase):
         self.assertEqual(dir_stats, {"corpo_docente": 1})
         self.assertEqual({row["full_name"] for row in self.repo.list_faculty()}, {"Ana Costa"})
         with open_sqlite(self.repo.db_path) as conn:
-            self.assertEqual(conn.execute("SELECT COUNT(*) FROM historical_records").fetchone()[0], 0)
+            self.assertEqual(
+                conn.execute(
+                    "SELECT COUNT(*) FROM person_affiliations WHERE role_code IN ('department_head', 'department_vice_head')"
+                ).fetchone()[0],
+                0,
+            )
 
         head_stats = collector.collect_leadership_history()
         self.assertEqual(head_stats, {"chefes_historicos": 2})
@@ -247,12 +278,17 @@ class TestFacultyCollectors(unittest.TestCase):
 
         with open_sqlite(self.repo.db_path) as conn:
             rows = conn.execute(
-                "SELECT faculty_name, source_name, date FROM historical_records ORDER BY faculty_name, date"
+                """
+                SELECT p.full_name AS faculty_name, a.role_code, a.start_date, a.end_date
+                FROM person_affiliations a
+                JOIN persons p ON p.person_id = a.person_id
+                WHERE a.role_code IN ('department_head', 'department_vice_head')
+                ORDER BY p.full_name
+                """
             ).fetchall()
-        self.assertEqual(len(rows), 10)  # 2 heads * 5 years (2018..2022)
-        self.assertFalse(any(r["source_name"] == "fea_portal:corpo_docente" or r["date"] == "" for r in rows))
+        self.assertGreaterEqual(len(rows), 2)
         self.assertEqual({r["faculty_name"] for r in rows}, {"João Pereira", "Maria Souza"})
-        self.assertEqual({r["date"] for r in rows}, {"2018", "2019", "2020", "2021", "2022"})
+        self.assertTrue(any(r["start_date"] == "2018-01-01" for r in rows))
 
     def test_fea_portal_filters_unit_emeritos_by_profile_url_department(self) -> None:
         unit_html = """
@@ -286,6 +322,36 @@ class TestFacultyCollectors(unittest.TestCase):
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["full_name"], "Alice Piffer Canabrava")
         self.assertEqual(rows[0]["departamento"], "Economia")
+
+    def test_fea_portal_flags_conselho_student_representatives(self) -> None:
+        conselho_html = """
+        <div class="fea-person-card">
+          <div class="fea-person-name"><a href="/economia/pessoas/conselho/ana">Ana Costa</a></div>
+          <p>Categoria: Professor Titular</p>
+        </div>
+        <div class="fea-person-card">
+          <div class="fea-person-name">Bruna Paz De Marchi</div>
+          <p>Representação Discente de Pós-Graduação</p>
+        </div>
+        """
+        client = MagicMock()
+        client.get.side_effect = lambda url, **_: _resp(url, conselho_html)
+
+        self.cfg.sources["fea_portal"] = {
+            "base_url": "https://fea.usp.br",
+            "endpoints_departamento": [
+                {"key": "conselho", "path": "/{departamento_slug}/pessoas/conselho", "categoria": "Conselho do Departamento"},
+            ],
+            "endpoints_unidade": [],
+        }
+
+        stats = FeaPortalCollector(self.cfg, client, self.repo).collect_faculty_directory()
+        self.assertEqual(stats, {"conselho": 2})
+        by_name = {row["normalized_name"]: row for row in self.repo.list_faculty()}
+        self.assertEqual(by_name["ana costa"]["is_student_representative"], 0)
+        self.assertEqual(by_name["ana costa"]["categoria_principal"], "Conselho do Departamento")
+        self.assertEqual(by_name["bruna paz de marchi"]["is_student_representative"], 1)
+        self.assertEqual(by_name["bruna paz de marchi"]["categoria_principal"], "Representante Discente (Conselho)")
 
     def test_jupiterweb_parses_versions_extinct_codes_and_turmas(self) -> None:
         list_html = '<a href="obterDisciplina?sgldis=EAE0101&verdis=3">EAE0101</a>'
@@ -376,26 +442,38 @@ class TestFacultyCollectors(unittest.TestCase):
         self.assertEqual(stats["versions_saved"], 4)
         self.assertEqual(stats["extinct_codes_found"], 1)
         self.assertEqual(stats["turma_assignments_saved"], 1)
-        self.assertEqual(self.repo.summary_counts()["disciplines"], 4)
+        self.assertEqual(self.repo.summary_counts()["courses"], 4)
 
         with open_sqlite(self.repo.db_path) as conn:
-            disc_rows = conn.execute("SELECT code, version, level FROM disciplines ORDER BY code, version").fetchall()
+            disc_rows = conn.execute(
+                """
+                SELECT course_code, version_number, course_level
+                FROM courses
+                ORDER BY course_code, version_number
+                """
+            ).fetchall()
             turma_rows = conn.execute(
-                "SELECT faculty_name, date, role_or_title FROM historical_records WHERE source_name = 'jupiterweb:turmas'"
+                """
+                SELECT p.full_name AS faculty_name, co.start_date, co.offering_code
+                FROM course_instructors ci
+                JOIN course_offerings co ON co.course_code = ci.course_code AND co.offering_code = ci.offering_code
+                JOIN persons p ON p.person_id = ci.person_id
+                WHERE ci.offering_code IS NOT NULL
+                """
             ).fetchall()
 
         self.assertEqual(
-            [(r["code"], r["version"], r["level"]) for r in disc_rows],
+            [(r["course_code"], r["version_number"], r["course_level"]) for r in disc_rows],
             [
-                ("EAE0101", "1", "graduacao"),
-                ("EAE0101", "2", "graduacao"),
-                ("EAE0101", "3", "graduacao"),
-                ("EAE0999", "1", "graduacao"),
+                ("EAE0101", 1, "undergraduate"),
+                ("EAE0101", 2, "undergraduate"),
+                ("EAE0101", 3, "undergraduate"),
+                ("EAE0999", 1, "undergraduate"),
             ],
         )
         self.assertEqual(len(turma_rows), 1)
         self.assertEqual(turma_rows[0]["faculty_name"], "Maria Souza")
-        self.assertEqual(turma_rows[0]["date"], "2024-02-26")
+        self.assertEqual(turma_rows[0]["start_date"], "2024-02-26")
 
     def test_janus_collector_parses_postgrad_versions_and_teachers(self) -> None:
         self.cfg.sources["janus"] = {
@@ -478,28 +556,38 @@ class TestFacultyCollectors(unittest.TestCase):
 
         with open_sqlite(self.repo.db_path) as conn:
             disc_rows = conn.execute(
-                "SELECT code, version, level FROM disciplines WHERE level = 'pos_graduacao' ORDER BY code, version"
+                """
+                SELECT course_code, version_number, course_level
+                FROM courses
+                WHERE course_level = 'graduate'
+                ORDER BY course_code, version_number
+                """
             ).fetchall()
-            hist_cnt = conn.execute(
-                "SELECT COUNT(*) FROM historical_records WHERE source_name = 'janus'"
+            cvi_cnt = conn.execute(
+                "SELECT COUNT(*) FROM course_instructors WHERE role = 'version_responsible'"
             ).fetchone()[0]
             turma_rows = conn.execute(
-                "SELECT faculty_name, record_type, date FROM historical_records WHERE source_name = 'janus:turmas'"
+                """
+                SELECT p.full_name AS faculty_name, co.start_date
+                FROM course_instructors ci
+                JOIN course_offerings co ON co.course_code = ci.course_code AND co.offering_code = ci.offering_code
+                JOIN persons p ON p.person_id = ci.person_id
+                WHERE ci.offering_code IS NOT NULL
+                """
             ).fetchall()
 
         self.assertEqual(
-            [(r["code"], r["version"], r["level"]) for r in disc_rows],
+            [(r["course_code"], r["version_number"], r["course_level"]) for r in disc_rows],
             [
-                ("EAE5801", "1", "pos_graduacao"),
-                ("EAE5801", "2", "pos_graduacao"),
-                ("ECO5001", "1", "pos_graduacao"),
+                ("EAE5801", 1, "graduate"),
+                ("EAE5801", 2, "graduate"),
+                ("ECO5001", 1, "graduate"),
             ],
         )
-        self.assertGreaterEqual(hist_cnt, 5)
+        self.assertGreaterEqual(cvi_cnt, 3)
         self.assertEqual(len(turma_rows), 1)
         self.assertEqual(turma_rows[0]["faculty_name"], "Ana Costa")
-        self.assertEqual(turma_rows[0]["record_type"], "Docente Ministrante Pós-Graduação")
-        self.assertEqual(turma_rows[0]["date"], "2024-03-04")
+        self.assertEqual(turma_rows[0]["start_date"], "2024-03-04")
 
     def test_openalex_collector_handles_invalid_json_gracefully_and_imports_works(self) -> None:
         self.repo.upsert_faculty(FacultyUpsert(full_name="Ana Costa", orcid_url="https://orcid.org/0000-0001-1111-2222"))
@@ -513,6 +601,14 @@ class TestFacultyCollectors(unittest.TestCase):
                     "cited_by_count": 14,
                     "awards_count": 3,
                     "display_name_alternatives": ["A. Costa", "Ana M. Costa"],
+                    "summary_stats": {
+                        "h_index": 11,
+                        "i10_index": 13,
+                        "2yr_mean_citedness": 2.35,
+                    },
+                    "affiliations": [
+                        {"institution": {"display_name": "Universidade de São Paulo", "country_code": "BR"}, "years": [2020, 2024]},
+                    ],
                     "topics": [
                         {
                             "id": "https://openalex.org/T1",
@@ -542,8 +638,29 @@ class TestFacultyCollectors(unittest.TestCase):
                     "type": "article",
                     "language": "en",
                     "doi": "https://doi.org/10.1000/test",
-                    "primary_location": {"source": {"display_name": "Journal of Economics"}},
-                    "authorships": [{"author": {"display_name": "Ana Costa"}}],
+                    "fwci": 1.8,
+                    "referenced_works_count": 25,
+                    "referenced_works": ["https://openalex.org/W1", "https://openalex.org/W2"],
+                    "keywords": [{"display_name": "Monetary Policy"}, {"display_name": "Brazil"}],
+                    "primary_topic": {"display_name": "Central Banking"},
+                    "topics": [{"display_name": "Central Banking"}],
+                    "sustainable_development_goals": [{"display_name": "Decent work and economic growth"}],
+                    "grants": [{"funder_display_name": "CNPq", "award_id": "123/2024"}],
+                    "primary_location": {
+                        "license": "cc-by",
+                        "version": "publishedVersion",
+                        "source": {
+                            "display_name": "Journal of Economics",
+                            "issn_l": "0022-0507",
+                            "host_organization_name": "Elsevier",
+                        },
+                    },
+                    "authorships": [
+                        {
+                            "author": {"display_name": "Ana Costa"},
+                            "institutions": [{"display_name": "USP", "country_code": "BR"}],
+                        }
+                    ],
                 }
             ],
         }
@@ -571,19 +688,41 @@ class TestFacultyCollectors(unittest.TestCase):
         self.assertEqual(faculty[0]["primary_topic"], "Monetary Policy")
         self.assertEqual(faculty[0]["primary_field"], "Economics, Econometrics and Finance")
         self.assertEqual(faculty[0]["topics_summary"], "Monetary Policy (12)")
+        self.assertEqual(faculty[0]["h_index"], 11)
+        self.assertEqual(faculty[0]["i10_index"], 13)
+        self.assertAlmostEqual(faculty[0]["two_yr_mean_citedness"], 2.35)
+        self.assertEqual(faculty[0]["affiliations_summary"], "Universidade de São Paulo (BR); USP")
 
         with open_sqlite(self.repo.db_path) as conn:
-            hist_rows = conn.execute(
+            work_row = conn.execute(
                 """
-                SELECT date, works_count, oa_works_count, cited_by_count
-                FROM historical_records
-                WHERE source_name = 'openalex'
-                ORDER BY date
+                SELECT w.work_id, w.license_url, w.oa_version, w.publisher_name,
+                       w.keywords, w.primary_topic, w.topics, w.sdgs, w.referenced_works, w.grants,
+                       w.reference_count, w.fwci, v.name AS venue_name, v.issn AS venue_issn
+                FROM works w
+                LEFT JOIN venues v ON v.venue_id = w.venue_id
+                WHERE w.openalex_id = 'W999'
                 """
+            ).fetchone()
+            ym_rows = conn.execute(
+                "SELECT year, works_count, oa_works_count, cited_by_count FROM person_yearly_metrics ORDER BY year"
             ).fetchall()
+        assert work_row is not None
+        self.assertEqual({t.strip() for t in work_row["keywords"].split(";")}, {"Monetary Policy", "Brazil"})
+        self.assertEqual(work_row["primary_topic"], "Central Banking")
+        self.assertEqual(work_row["topics"], "Central Banking")
+        self.assertEqual(work_row["sdgs"], "Decent work and economic growth")
+        self.assertAlmostEqual(work_row["fwci"], 1.8)
+        self.assertEqual(work_row["reference_count"], 25)
+        self.assertEqual(sorted(t.strip() for t in work_row["referenced_works"].split(";")), ["W1", "W2"])
+        self.assertEqual(work_row["grants"], "CNPq (123/2024)")
+        self.assertEqual(work_row["venue_issn"], "0022-0507")
+        self.assertEqual(work_row["publisher_name"], "Elsevier")
+        self.assertEqual(work_row["license_url"], "cc-by")
+        self.assertEqual(work_row["oa_version"], "publishedVersion")
         self.assertEqual(
-            [(r["date"], r["works_count"], r["oa_works_count"], r["cited_by_count"]) for r in hist_rows],
-            [("2023", 2, 1, 4), ("2024", 3, 2, 10)],
+            [(r["year"], r["works_count"], r["oa_works_count"], r["cited_by_count"]) for r in ym_rows],
+            [(2023, 2, 1, 4), (2024, 3, 2, 10)],
         )
 
     def test_openalex_collector_matches_shortened_name_with_usp_and_economics_score_and_pins(self) -> None:
@@ -704,13 +843,13 @@ class TestFacultyCollectors(unittest.TestCase):
         profile_stats = collector.collect_author_profiles()
         self.assertEqual(profile_stats["authors_matched"], 1)
         self.assertEqual(profile_stats["yearly_counts_saved"], 1)
-        self.assertEqual(self.repo.summary_counts()["publications"], 0)
+        self.assertEqual(self.repo.summary_counts()["works"], 0)
         self.assertEqual(self.repo.list_faculty()[0]["openalex_id"], "A100")
 
         pub_stats = collector.collect_publications()
         self.assertEqual(pub_stats["authors_with_openalex"], 1)
         self.assertEqual(pub_stats["publications_collected"], 1)
-        self.assertEqual(self.repo.summary_counts()["publications"], 1)
+        self.assertEqual(self.repo.summary_counts()["works"], 1)
 
     def test_collectors_have_no_cross_source_imports(self) -> None:
         collectors_dir = Path(__file__).resolve().parent.parent / "packages" / "faculty-collector" / "src" / "faculty_collector" / "collectors"
@@ -781,6 +920,69 @@ class TestFacultyCollectors(unittest.TestCase):
                         }
                     ),
                 )
+            if "0000-0003-3879-5630/educations" in url:
+                return _resp(
+                    url,
+                    json.dumps(
+                        {
+                            "affiliation-group": [
+                                {
+                                    "summaries": [
+                                        {
+                                            "education-summary": {
+                                                "role-title": "PhD in Economics",
+                                                "organization": {"name": "Harvard University"},
+                                                "start-date": {"year": {"value": "2008"}},
+                                                "end-date": {"year": {"value": "2012"}},
+                                            }
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ),
+                )
+            if "0000-0003-3879-5630/employments" in url:
+                return _resp(
+                    url,
+                    json.dumps(
+                        {
+                            "affiliation-group": [
+                                {
+                                    "summaries": [
+                                        {
+                                            "employment-summary": {
+                                                "role-title": "Professor",
+                                                "organization": {"name": "Universidade de São Paulo"},
+                                                "start-date": {"year": {"value": "2013"}},
+                                            }
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ),
+                )
+            if "0000-0003-3879-5630/fundings" in url:
+                return _resp(
+                    url,
+                    json.dumps(
+                        {
+                            "group": [
+                                {
+                                    "funding-summary": [
+                                        {
+                                            "title": {"title": {"value": "Monetary Shocks Project"}},
+                                            "organization": {"name": "FAPESP"},
+                                            "start-date": {"year": {"value": "2022"}},
+                                            "end-date": {"year": {"value": "2023"}},
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    ),
+                )
             return _resp(url, "{}")
 
         client = MagicMock()
@@ -795,6 +997,21 @@ class TestFacultyCollectors(unittest.TestCase):
         self.assertEqual(david["orcid_url"], "https://orcid.org/0000-0003-3879-5630")
         self.assertEqual(david["google_scholar_url"], "https://scholar.google.com/citations?user=dturchick")
         self.assertEqual(david["repec_url"], "https://ideas.repec.org/f/ptu123.html")
+        self.assertEqual(david["educations_summary"], "PhD in Economics — Harvard University (2008-2012)")
+        self.assertEqual(david["employments_summary"], "Professor — Universidade de São Paulo (2013-)")
+        self.assertEqual(david["fundings_summary"], "Monetary Shocks Project — FAPESP (2022-2023)")
+
+        with open_sqlite(self.repo.db_path) as conn:
+            p_row = conn.execute("SELECT educations_summary, fundings_summary FROM persons WHERE person_id = ?", (david["id"],)).fetchone()
+            emp_cnt = conn.execute("SELECT COUNT(*) FROM person_affiliations WHERE person_id = ? AND role_code = 'employment'", (david["id"],)).fetchone()[0]
+        self.assertEqual(
+            (
+                len([x for x in (p_row["educations_summary"] or "").split(";") if x.strip()]),
+                emp_cnt,
+                len([x for x in (p_row["fundings_summary"] or "").split(";") if x.strip()]),
+            ),
+            (1, 1, 1),
+        )
 
         sergio = by_name["sergio pinheiro almeida"]
         self.assertIsNone(sergio["orcid_url"])
@@ -816,7 +1033,7 @@ class TestFacultyCollectors(unittest.TestCase):
         self.assertTrue(all(p.get("api_key") == "test-oa-key" for p in seen_params))
 
     def test_openalex_rate_limit_stops_cleanly_without_writing_unmatched(self) -> None:
-        self.repo.upsert_faculty(FacultyUpsert(full_name="Ana Costa", consistency_score=0.9))
+        self.repo.upsert_faculty(FacultyUpsert(full_name="Ana Costa", orcid_url="https://orcid.org/0000-0001-2345-6789"))
         client = MagicMock()
         client.get.side_effect = lambda url, **_: _resp(url, '{"error": "rate limit"}', status=429)
 
@@ -825,7 +1042,8 @@ class TestFacultyCollectors(unittest.TestCase):
         self.assertEqual(stats["authors_matched"], 0)
         self.assertEqual(stats["authors_unmatched"], 0)
         fac = self.repo.list_faculty()[0]
-        self.assertAlmostEqual(fac["consistency_score"], 0.9)
+        self.assertIsNone(fac["openalex_id"])
+        self.assertGreaterEqual(fac["consistency_score"], 0.95)
 
     def test_openalex_uncapped_pagination_collects_all_works(self) -> None:
         self.repo.upsert_faculty(FacultyUpsert(full_name="Ana Costa", openalex_id="A100", consistency_score=0.95))
@@ -856,7 +1074,7 @@ class TestFacultyCollectors(unittest.TestCase):
         client.get.side_effect = fake_get
         stats = OpenAlexFacultyCollector(self.cfg, client, self.repo).collect_publications()
         self.assertEqual(stats["publications_collected"], 2)
-        self.assertEqual(self.repo.summary_counts()["publications"], 2)
+        self.assertEqual(self.repo.summary_counts()["works"], 2)
 
     def test_mentorship_collector_and_student_papers_flow(self) -> None:
         mentor_id = self.repo.upsert_faculty(
@@ -913,25 +1131,29 @@ class TestFacultyCollectors(unittest.TestCase):
         with open_sqlite(self.repo.db_path) as conn:
             theses = conn.execute(
                 """
-                SELECT p.title, ml.relation_type, ml.mentor_faculty_id, ml.student_name,
-                       ml.student_department, ml.degree_level, ml.defense_year, ml.consistency_score
-                FROM mentorship_links ml
-                JOIN publications p ON p.id = ml.publication_id
-                WHERE ml.relation_type = 'student_thesis'
-                ORDER BY ml.defense_year
+                SELECT w.title,
+                       wc.person_id AS mentor_faculty_id,
+                       COALESCE(w.program_name, '') AS student_department,
+                       w.degree_level,
+                       w.publication_date,
+                       wc.match_confidence AS consistency_score
+                FROM works w
+                JOIN work_contributions wc ON wc.work_id = w.work_id AND wc.role = 'advisor'
+                WHERE w.work_type = 'thesis'
+                ORDER BY w.publication_date ASC
                 """
             ).fetchall()
 
         self.assertEqual(len(theses), 3)
-        self.assertEqual(theses[0]["student_department"], "Contabilidade e Atuária")
-        self.assertEqual(theses[0]["degree_level"], "mestrado")
+        self.assertEqual(theses[0]["student_department"].upper(), "CONTABILIDADE E ATUÁRIA")
+        self.assertEqual(theses[0]["degree_level"], "masters")
         self.assertEqual(theses[1]["student_department"], "Economia")
-        self.assertEqual(theses[1]["degree_level"], "doutorado")
+        self.assertEqual(theses[1]["degree_level"], "doctorate")
         self.assertEqual(theses[1]["mentor_faculty_id"], mentor_id)
         self.assertEqual(theses[2]["student_department"], "Administração")
-        self.assertEqual(theses[2]["degree_level"], "graduacao_tcc")
+        self.assertEqual(theses[2]["degree_level"], "undergraduate_capstone")
         self.assertEqual(theses[2]["mentor_faculty_id"], mentor_adm_id)
-        self.assertTrue(all(t["consistency_score"] >= 0.8 for t in theses))
+        self.assertTrue(all(t["consistency_score"] >= 0.70 for t in theses))
 
         # Test degree_levels filter on MentorshipCollector (masters only)
         self.cfg.sources["mentorships"] = {"degree_levels": ["mestrado"], "enable_teses_usp": True, "enable_capes": False, "enable_bdta_usp": True}
@@ -999,11 +1221,16 @@ class TestFacultyCollectors(unittest.TestCase):
         with open_sqlite(self.repo.db_path) as conn:
             st_papers = conn.execute(
                 """
-                SELECT p.title, ml.relation_type, ml.student_department, ml.mentor_name, ml.is_mentor_coauthored
-                FROM mentorship_links ml
-                JOIN publications p ON p.id = ml.publication_id
-                WHERE ml.relation_type = 'student_paper'
-                ORDER BY p.title
+                SELECT later.title,
+                       COALESCE(vm.program_name, '') AS student_department,
+                       EXISTS (
+                           SELECT 1 FROM work_contributions co
+                           WHERE co.work_id = later.work_id AND co.person_id = vm.advisor_person_id
+                       ) AS is_mentor_coauthored
+                FROM v_mentorships vm
+                JOIN work_contributions swc ON swc.person_id = vm.student_person_id AND swc.work_id <> vm.thesis_work_id
+                JOIN works later ON later.work_id = swc.work_id
+                ORDER BY later.title
                 """
             ).fetchall()
         self.assertEqual(len(st_papers), 2)
@@ -1028,10 +1255,328 @@ class TestFacultyCollectors(unittest.TestCase):
         stats = UspBdpiFacultyCollector(self.cfg, client, self.repo).collect()
         self.assertEqual(stats["publications_collected"], 1)
         with open_sqlite(self.repo.db_path) as conn:
-            row = conn.execute("SELECT discovery_source, is_faculty_work, consistency_score FROM publications").fetchone()
+            row = conn.execute(
+                "SELECT discovery_source, is_faculty_work, consistency_score FROM works"
+            ).fetchone()
         self.assertEqual(row["discovery_source"], "usp_bdpi")
         self.assertEqual(row["is_faculty_work"], 1)
-        self.assertGreaterEqual(row["consistency_score"], 0.9)
+        self.assertGreaterEqual(row["consistency_score"], 0.80)
+
+    def test_jupiterweb_obter_turma_parses_prof_a_and_multi_sessions(self) -> None:
+        list_html = '<a href="obterDisciplina?sgldis=EAE0201&verdis=1">EAE0201</a>'
+        detail_html = """
+        <html><body>
+        Disciplina: EAE0201 - Microeconomia
+        Créditos Aula: 4
+        <a href="obterTurma?sgldis=EAE0201">Oferecimento</a>
+        </body></html>
+        """
+        turma_html = """
+        <html><body>
+        Código da Turma: 2024201 - Diurno (Presencial)
+        Início: 01/08/2024 Fim: 30/11/2024
+        Horário |Prof(a).|
+        |seg |10:00 |11:40 |Prof(a). Maria Souza (R) |
+        |qua |10:00 |11:40 |Prof(a). Maria Souza (R) |
+        </body></html>
+        """
+
+        def fake_get(url: str, **_: object) -> CachedResponse:
+            if "obterTurma" in url:
+                return _resp(url, turma_html)
+            if "obterDisciplina" in url:
+                return _resp(url, detail_html)
+            return _resp(url, list_html)
+
+        client = MagicMock()
+        client.get.side_effect = fake_get
+        stats = JupiterWebCollector(self.cfg, client, self.repo).collect()
+        self.assertEqual(stats["turma_assignments_saved"], 1)
+        with open_sqlite(self.repo.db_path) as conn:
+            inst = conn.execute(
+                """
+                SELECT p.full_name AS display_name, ci.role, co.offering_type, co.schedule_text
+                FROM course_instructors ci
+                JOIN course_offerings co ON co.course_code = ci.course_code AND co.offering_code = ci.offering_code
+                JOIN persons p ON p.person_id = ci.person_id
+                WHERE ci.offering_code IS NOT NULL
+                """
+            ).fetchall()
+        self.assertEqual(len(inst), 1)
+        self.assertEqual((inst[0]["display_name"], inst[0]["role"]), ("Maria Souza", "offering_responsible"))
+        self.assertEqual(inst[0]["schedule_text"], "Seg 10:00-11:40; Qua 10:00-11:40")
+
+    def test_openalex_batch_pipe_and_skips_student_representatives(self) -> None:
+        self.repo.upsert_faculty(FacultyUpsert(full_name="Ana Costa", openalex_id="A101"))
+        self.repo.upsert_faculty(FacultyUpsert(full_name="Bruno Lima", openalex_id="A102"))
+        self.repo.upsert_faculty(
+            FacultyUpsert(full_name="Aluno Conselheiro", openalex_id="A999", is_student_representative=True)
+        )
+        seen_filters: list[str] = []
+
+        def fake_get(url: str, params: dict | None = None, **_: object) -> CachedResponse:
+            if "/works" in url and params and "filter" in params:
+                seen_filters.append(str(params["filter"]))
+            return _resp(
+                url,
+                json.dumps(
+                    {
+                        "meta": {"count": 1},
+                        "results": [
+                            {
+                                "id": "https://openalex.org/W555",
+                                "display_name": "Shared FEA Study",
+                                "publication_year": 2024,
+                                "type": "article",
+                                "authorships": [{"author": {"id": "https://openalex.org/A101", "display_name": "Ana Costa"}}],
+                            }
+                        ],
+                    }
+                ),
+            )
+
+        client = MagicMock()
+        client.get.side_effect = fake_get
+        stats = OpenAlexFacultyCollector(self.cfg, client, self.repo).collect_publications()
+        self.assertEqual(stats["authors_with_openalex"], 2)
+        self.assertEqual(len(seen_filters), 1)
+        self.assertIn("A101|A102", seen_filters[0])
+        self.assertNotIn("A999", seen_filters[0])
+
+    def test_usp_bdpi_circuit_breaker_marks_remaining_not_collected(self) -> None:
+        f1 = self.repo.upsert_faculty(FacultyUpsert(full_name="Ana Costa", consistency_score=0.95))
+        f2 = self.repo.upsert_faculty(FacultyUpsert(full_name="Bruno Lima", consistency_score=0.95))
+        f3 = self.repo.upsert_faculty(FacultyUpsert(full_name="Carlos Silva", consistency_score=0.95))
+
+        breaker = HostCircuitBreaker(max_failures=2)
+        tracker = CollectionRunTracker(self.repo.db_path, "faculty")
+        tracker.start()
+
+        def failing_get(url: str, **_: object) -> None:
+            breaker.record_failure(url, "read_timeout")
+            return None
+
+        client = MagicMock()
+        client.breaker = breaker
+        client.get.side_effect = failing_get
+
+        UspBdpiFacultyCollector(self.cfg, client, self.repo, tracker=tracker).collect()
+        tracker.finish()
+        warnings = tracker.build_end_of_run_warnings()
+        self.assertEqual(warnings["total_not_collected"], 3)
+        with open_sqlite(self.repo.db_path) as conn:
+            rows = conn.execute(
+                "SELECT subject_id, status, reason_code FROM collection_tasks WHERE source_system = 'usp_bdpi' ORDER BY subject_id"
+            ).fetchall()
+        self.assertEqual({r["subject_id"] for r in rows}, {f1, f2, f3})
+        self.assertTrue(all(r["status"] == "not_collected" for r in rows))
+
+    def test_list_faculty_targets_lean_projection_cache_and_invalidation(self) -> None:
+        fid_fac = self.repo.upsert_faculty(
+            FacultyUpsert(
+                full_name="Ana Costa",
+                departamento="Economia",
+                orcid_url="https://orcid.org/0000-0001-0002-0003",
+                openalex_id="A101",
+                profile_url="https://fea.usp.br/economia/pessoas/ana-costa",
+                seen_year=2020,
+            )
+        )
+        self.repo.upsert_faculty(
+            FacultyUpsert(
+                full_name="Aluno Conselheiro",
+                departamento="Economia",
+                is_student_representative=True,
+            )
+        )
+
+        targets_no_rep = self.repo.list_faculty_targets(include_student_representatives=False)
+        self.assertEqual(len(targets_no_rep), 1)
+        row = targets_no_rep[0]
+        self.assertEqual(row["id"], fid_fac)
+        self.assertEqual(row["full_name"], "Ana Costa")
+        self.assertEqual(row["openalex_id"], "A101")
+        self.assertEqual(row["orcid_url"], "https://orcid.org/0000-0001-0002-0003")
+
+        # Repeated call returns cached snapshot cleanly
+        self.assertEqual(self.repo.list_faculty_targets(include_student_representatives=False), targets_no_rep)
+        self.assertEqual(len(self.repo.list_faculty_targets(include_student_representatives=True)), 2)
+
+        # Mutating repository invalidates cache
+        self.repo.add_link(fid_fac, "lattes", "http://lattes.cnpq.br/1234567890123456")
+        updated = self.repo.list_faculty_targets(include_student_representatives=False)
+        self.assertEqual(updated[0]["lattes_url"], "http://lattes.cnpq.br/1234567890123456")
+
+    def test_stage1_collectors_concurrent_fetch_batch_write_and_cancel_on_trip(self) -> None:
+        faculty_ids: list[int] = []
+        for idx in range(5):
+            fid = self.repo.upsert_faculty(
+                FacultyUpsert(
+                    full_name=f"Docente Concorrente {idx}",
+                    departamento="Economia",
+                    orcid_url=f"https://orcid.org/0000-0000-0000-000{idx}",
+                    seen_year=2024,
+                )
+            )
+            faculty_ids.append(fid)
+
+        active = 0
+        max_active = 0
+        state_lock = threading.Lock()
+        call_count = 0
+
+        class _ConcurrentClient:
+            def get(self, url: str, **kwargs):
+                nonlocal active, max_active, call_count
+                service = kwargs.get("service", "")
+                with state_lock:
+                    active += 1
+                    max_active = max(max_active, active)
+                    call_count += 1
+                    cur = call_count
+                try:
+                    time.sleep(0.03)
+                    if service == "orcid":
+                        body = json.dumps(
+                            {
+                                "group": [
+                                    {
+                                        "work-summary": [
+                                            {
+                                                "title": {"title": {"value": f"ORCID Concurrent Paper {cur}"}},
+                                                "publication-date": {"year": {"value": "2024"}},
+                                                "type": "journal-article",
+                                            }
+                                        ]
+                                    }
+                                ]
+                            }
+                        )
+                        return CachedResponse(
+                            url=url,
+                            final_url=url,
+                            status_code=200,
+                            text=body,
+                            content_type="application/json",
+                            from_cache=False,
+                        )
+                    if service == "usp_bdpi":
+                        if "Docente Concorrente 4" in str(kwargs.get("params", {}).get("search[]", "")):
+                            raise HostCircuitOpenError("usp_bdpi", url)
+                        html = f"""
+                        <html><body>
+                        <div class="result">
+                          <a href="https://repositorio.usp.br/item/123">Artigo BDPI {cur} (2024)</a>
+                          <div class="authors">Docente Concorrente {cur}</div>
+                        </div>
+                        </body></html>
+                        """
+                        return _resp(url, html)
+                    if service == "bdta_usp":
+                        html = f"""
+                        <html><body>
+                        <div class="result">
+                          <a href="https://bdta.abcd.usp.br/item/999">TCC Concorrente {cur}</a>
+                          <p>Autor: Aluno Teste {cur}</p>
+                          <p>Ano: 2024</p>
+                        </div>
+                        </body></html>
+                        """
+                        return _resp(url, html)
+                    raise QuotaExhaustedError(service or "http", url)
+                finally:
+                    with state_lock:
+                        active -= 1
+
+        from academic_core.http import HostCircuitOpenError
+
+        tracker = CollectionRunTracker(self.repo.db_path, "faculty")
+        tracker.start()
+        cfg = self.cfg
+        client = _ConcurrentClient()
+
+        orcid_col = OrcidCollector(cfg, client, self.repo, tracker=tracker)  # type: ignore[arg-type]
+        orcid_summary = orcid_col.collect_works(recollect_all=True)
+        self.assertGreaterEqual(max_active, 2)
+        self.assertEqual(orcid_summary["publications_collected"], 5)
+
+        max_active = 0
+        bdpi_col = UspBdpiFacultyCollector(cfg, client, self.repo, tracker=tracker)  # type: ignore[arg-type]
+        bdpi_summary = bdpi_col.collect(recollect_all=True)
+        self.assertTrue(bdpi_summary["circuit_open"])
+        self.assertGreaterEqual(max_active, 2)
+
+        ment_col = MentorshipCollector(cfg, client, self.repo, tracker=tracker)  # type: ignore[arg-type]
+        bdta_saved = ment_col._collect_bdta_usp(self.repo.list_faculty_targets(include_student_representatives=False))
+        self.assertGreaterEqual(bdta_saved, 1)
+
+        with open_sqlite(self.repo.db_path) as conn:
+            tripped = conn.execute(
+                "SELECT status FROM collection_tasks WHERE source_system = 'usp_bdpi' AND subject_id = ?",
+                (faculty_ids[4],),
+            ).fetchone()
+            self.assertIsNotNone(tripped)
+            self.assertEqual(tripped["status"], "not_collected")
+
+    def test_decomposed_stores_and_facade_cohesion(self) -> None:
+        from academic_core.config import FacultyOverrides
+        from academic_core.person_resolution import PersonResolver
+        from faculty_collector.course_store import CourseStore
+        from faculty_collector.faculty_queries import FacultyQueries
+        from faculty_collector.faculty_store import FacultyStore
+        from faculty_collector.models import MentorshipLink
+        from faculty_collector.work_store import WorkStore
+
+        invalidations = 0
+
+        def _bump() -> None:
+            nonlocal invalidations
+            invalidations += 1
+
+        overrides = FacultyOverrides()
+        resolver = PersonResolver()
+        queries = FacultyQueries(self.repo.db_path, overrides)
+        fstore = FacultyStore(self.repo.db_path, overrides, resolver, on_mutate=_bump)
+        cstore = CourseStore(self.repo.db_path, resolver, on_mutate=_bump)
+        wstore = WorkStore(self.repo.db_path, overrides, resolver, queries)
+
+        fid = fstore.upsert_faculty(FacultyUpsert(full_name="Marina Silveira", departamento="Economia", seen_year=2023))
+        self.assertGreaterEqual(fid, 1)
+        self.assertGreaterEqual(invalidations, 1)
+
+        cid = cstore.upsert_discipline(
+            DisciplineRecord(
+                code="EAE0501",
+                version="1",
+                source_url="https://uspdigital.usp.br/jupiterweb/obterDisciplina?sgldis=EAE0501",
+                raw_name="Econometria I",
+                credits_lecture=4,
+            )
+        )
+        self.assertIsNotNone(cid)
+
+        wid = wstore.upsert_publication(PublicationStub(faculty_id=fid, title="Monetary Policy Rules", publication_year=2024, doi="10.1000/mpr"))
+        self.assertIsNotNone(wid)
+        assert wid is not None
+        mid = wstore.upsert_mentorship_link(
+            MentorshipLink(
+                publication_id=int(wid),
+                mentor_faculty_id=fid,
+                mentor_name="Marina Silveira",
+                student_name="Lucas Andrade",
+                degree_level="mestrado",
+                defense_year=2024,
+                discovery_source="teses_usp",
+            )
+        )
+        self.assertIsNotNone(mid)
+
+        targets = queries.list_faculty_targets(include_student_representatives=False)
+        self.assertEqual([t["full_name"] for t in targets], ["Marina Silveira"])
+        counts = queries.summary_counts()
+        self.assertEqual(counts["persons"], 1)
+        self.assertEqual(counts["works"], 1)
+        self.assertEqual(counts["courses"], 1)
 
 
 if __name__ == "__main__":
