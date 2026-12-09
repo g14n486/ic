@@ -170,8 +170,8 @@ class PlaywrightFetcher:
                             body = resp.body()
                             if body and _MIN_PDF_BYTES <= len(body) <= self.max_download_bytes and body[:1024].lstrip().startswith(b"%PDF"):
                                 target.update({"bytes": body, "url": r_url, "status": resp.status, "ct": ct})
-                    except Exception:
-                        pass
+                    except Exception as exc:  # response body may be gone after navigation
+                        logger.debug("Could not inspect response %s: %s", resp.url, exc)
 
                 page.on("response", _on_response)
                 nav_status: int | None = None
