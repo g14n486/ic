@@ -13,10 +13,15 @@ from academic_core.config import WorkspacePaths, load_base_config
 class PubHttpSettings:
     user_agent: str
     timeout_seconds: int = 20
-    max_retries: int = 3
-    retry_backoff_seconds: float = 1.5
+    connect_timeout_seconds: float = 5.0
+    read_timeout_seconds: float = 15.0
+    max_retries: int = 1
+    retry_backoff_seconds: float = 0.5
     request_delay_seconds: float = 0.25
     max_download_bytes: int = 35 * 1024 * 1024
+    max_cache_body_bytes: int = 1_500_000
+    safety_reserve_remaining: int = 5
+    max_requests_per_source: int = 0
     mailto: str = "pesquisa-fea@usp.br"
     max_workers: int = 6
     use_curl_cffi_fallback: bool = True
@@ -50,6 +55,7 @@ class PublicationFilters:
     exclude_sources: list[str] = field(default_factory=list)
     only_missing: bool = True
     only_metadata_only: bool = False
+    only_not_collected: bool = False
     resolve_openalex_oa_pdf: bool = True
     max_publications: int = 0
 
@@ -83,10 +89,15 @@ def load_publications_config(
     http = PubHttpSettings(
         user_agent=str(ph.get("user_agent", base_http.user_agent)),
         timeout_seconds=int(ph.get("timeout_seconds", base_http.timeout_seconds)),
+        connect_timeout_seconds=float(ph.get("connect_timeout_seconds", base_http.connect_timeout_seconds)),
+        read_timeout_seconds=float(ph.get("read_timeout_seconds", base_http.read_timeout_seconds)),
         max_retries=int(ph.get("max_retries", base_http.max_retries)),
         retry_backoff_seconds=float(ph.get("retry_backoff_seconds", base_http.retry_backoff_seconds)),
         request_delay_seconds=float(ph.get("request_delay_seconds", base_http.request_delay_seconds)),
         max_download_bytes=int(ph.get("max_download_mb", 35)) * 1024 * 1024,
+        max_cache_body_bytes=int(ph.get("max_cache_body_bytes", base_http.max_cache_body_bytes)),
+        safety_reserve_remaining=int(ph.get("safety_reserve_remaining", base_http.safety_reserve_remaining)),
+        max_requests_per_source=int(ph.get("max_requests_per_source", base_http.max_requests_per_source)),
         mailto=str(ph.get("mailto", base_http.mailto)),
         max_workers=max(1, int(ph.get("max_workers", 6))),
         use_curl_cffi_fallback=bool(ph.get("use_curl_cffi_fallback", True)),

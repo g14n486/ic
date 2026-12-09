@@ -6,12 +6,18 @@ import importlib
 import logging
 import pkgutil
 import threading
-import time
 from pathlib import Path
 from typing import Any
 
 import requests
-from academic_core.http import ApiRateLimitError
+from academic_core.http import (
+    ApiRateLimitError,
+    HostCircuitBreaker,
+    HostCircuitOpenError,
+    QuotaExhaustedError,
+    ServiceQuotaGuard,
+    classify_request_exception_reason,
+)
 
 from ..config import PubHttpSettings
 from ..models import CandidateBundle, PublicationTarget, SourceResult
@@ -51,6 +57,19 @@ def discover_sources(*, force: bool = False) -> dict[str, type[BaseSource]]:
     return dict(_REGISTERED_CLASSES)
 
 
+_SOURCE_PROBE_URLS: dict[str, str] = {
+    "openalex": "https://api.openalex.org/",
+    "unpaywall": "https://api.unpaywall.org/",
+    "crossref": "https://api.crossref.org/",
+    "semantic_scholar": "https://api.semanticscholar.org/",
+    "openaire": "https://api.openaire.eu/",
+    "core": "https://api.core.ac.uk/",
+    "usp_bdpi": "https://repositorio.usp.br/",
+    "capes": "https://dadosabertos.capes.gov.br/",
+    "scielo": "https://search.scielo.org/",
+}
+
+
 class SourceRegistry:
     """Manages enabled source plugins and runs prioritized discovery."""
 
@@ -63,35 +82,37 @@ class SourceRegistry:
         *,
         rate_limited_sources: set[str] | None = None,
         rate_limit_lock: threading.Lock | None = None,
+        circuit_breaker: HostCircuitBreaker | None = None,
+        quota_guard: ServiceQuotaGuard | None = None,
     ) -> None:
         self.session = session
         self.http_cfg = http_cfg
         self.sources_cfg = sources_cfg or {}
         self.cache_dir = cache_dir
-        self._last_ts = 0.0
         self.rate_limited_sources: set[str] = rate_limited_sources if rate_limited_sources is not None else set()
         self._rate_limit_lock: threading.Lock = rate_limit_lock or threading.Lock()
+        self.circuit_breaker = circuit_breaker or HostCircuitBreaker()
+        self.quota_guard = quota_guard or ServiceQuotaGuard(
+            default_delay_seconds=http_cfg.request_delay_seconds,
+            safety_reserve_remaining=getattr(http_cfg, "safety_reserve_remaining", 5),
+            max_requests_per_source=getattr(http_cfg, "max_requests_per_source", 0),
+        )
         self._instances: dict[str, BaseSource] = {
             name: cls() for name, cls in discover_sources().items()
         }
 
     def is_rate_limited(self, source_name: str) -> bool:
         with self._rate_limit_lock:
-            return source_name in self.rate_limited_sources
+            return source_name in self.rate_limited_sources or bool(self.quota_guard.is_exhausted(source_name))
 
-    def mark_rate_limited(self, source_name: str) -> bool:
-        """Mark `source_name` rate-limited; returns True if newly marked."""
+    def mark_rate_limited(self, source_name: str, reason_code: str = "http_429") -> bool:
+        """Mark `source_name` quota-exhausted; returns True if newly marked."""
+        self.quota_guard.mark_exhausted(source_name, reason_code)
         with self._rate_limit_lock:
             if source_name in self.rate_limited_sources:
                 return False
             self.rate_limited_sources.add(source_name)
             return True
-
-    def _throttle(self) -> None:
-        wait = self.http_cfg.request_delay_seconds - (time.time() - self._last_ts)
-        if wait > 0:
-            time.sleep(wait)
-        self._last_ts = time.time()
 
     def _effective_priority(self, source: BaseSource) -> int:
         raw = self.sources_cfg.get(source.name, {}).get("priority")
@@ -140,8 +161,6 @@ class SourceRegistry:
         return selected
 
     def query_source(self, source: BaseSource, target: PublicationTarget) -> SourceResult:
-        if self.is_rate_limited(source.name):
-            return SourceResult(source_name=source.name)
         ctx = SourceContext(
             session=self.session,
             http_cfg=self.http_cfg,
@@ -151,21 +170,38 @@ class SourceRegistry:
         )
         if not source.can_handle(ctx):
             return SourceResult(source_name=source.name)
+
+        probe_url = _SOURCE_PROBE_URLS.get(source.name, f"https://{source.name}/")
+        if self.is_rate_limited(source.name):
+            return SourceResult(source_name=source.name, skipped_reason="http_429")
+        if self.circuit_breaker.is_blocked(probe_url):
+            return SourceResult(source_name=source.name, skipped_reason="host_circuit_open")
+
         try:
-            self._throttle()
+            self.quota_guard.acquire(source.name, probe_url)
             res = source.fetch(ctx)
+            self.circuit_breaker.record_success(probe_url)
             if res.has_anything:
                 res.meta.tag_source(source.name)
             return res
-        except ApiRateLimitError as exc:
-            if self.mark_rate_limited(source.name):
+        except (QuotaExhaustedError, ApiRateLimitError) as exc:
+            reason_code = getattr(exc, "reason_code", "http_429")
+            if self.mark_rate_limited(source.name, reason_code):
                 logger.warning(
-                    "[%s] API rate limit reached (%s) — skipping source for remaining items and moving to next step.",
+                    "[%s] Quota/rate limit reached (%s) — skipping source for remaining items and marking not_collected.",
                     source.name,
                     exc,
                 )
-            return SourceResult(source_name=source.name)
-        except (requests.RequestException, ValueError, OSError) as exc:
+            return SourceResult(source_name=source.name, skipped_reason=reason_code)
+        except HostCircuitOpenError:
+            return SourceResult(source_name=source.name, skipped_reason="host_circuit_open")
+        except requests.RequestException as exc:
+            reason_code = classify_request_exception_reason(exc)
+            if self.circuit_breaker.record_failure(probe_url, reason_code):
+                logger.warning("[%s] Host circuit opened after repeated failures (%s).", source.name, reason_code)
+            logger.debug("Source '%s' failed (DOI=%s): %s", source.name, target.cleaned_doi, exc)
+            return SourceResult(source_name=source.name, skipped_reason=reason_code)
+        except (ValueError, OSError) as exc:
             logger.debug("Source '%s' failed (DOI=%s): %s", source.name, target.cleaned_doi, exc)
             return SourceResult(source_name=source.name)
 
@@ -192,6 +228,8 @@ class SourceRegistry:
 
         for source in self.get_sources(phase=phase, only_names=only_sources, exclude_names=exclude_sources):
             res = self.query_source(source, target)
+            if res.skipped_reason:
+                bundle.skipped_sources.append((source.name, res.skipped_reason))
             for url in res.pdf_urls:
                 pdfs.append(url)
                 bundle.url_sources.setdefault(url, source.name)
@@ -203,6 +241,8 @@ class SourceRegistry:
                 bundle.url_sources.setdefault(url, source.name)
 
             bundle.meta.merge_from(res.meta)
+            if bundle.meta.doi and not target.cleaned_doi:
+                target.doi = bundle.meta.doi
             if bundle.meta.pmcid and not target.pmcid:
                 target.pmcid = bundle.meta.pmcid
 

@@ -4,20 +4,25 @@ from __future__ import annotations
 
 import logging
 import re
-import time
 from typing import Any
 from urllib.parse import quote
 
-from academic_core.http import ApiRateLimitError
+from academic_core.http import QuotaExhaustedError
 from academic_core.text import (
     clean_abstract,
+    clean_doi,
+    clean_text,
+    extract_jel_codes,
+    extract_openalex_work_enrichment,
+    merge_semicolon_values,
+    normalize_issn,
     normalize_name,
     normalize_title,
     reconstruct_abstract,
     title_similarity,
 )
 
-from ..models import SourceResult
+from ..models import PublicationMetadata, SourceResult
 from .base import BaseSource, SourceContext, safe_json
 from .registry import register_source
 
@@ -44,20 +49,26 @@ class OpenAlexSource(BaseSource):
     def fetch(self, ctx: SourceContext) -> SourceResult:
         res = SourceResult(source_name=self.name)
         t = ctx.target
-        if t.external_id and "openalex.org/" in t.external_id:
-            api_url = f"https://api.openalex.org/works/{t.external_id.rstrip('/').split('/')[-1]}"
-        elif ctx.cleaned_doi:
-            api_url = f"https://api.openalex.org/works/https://doi.org/{quote(ctx.cleaned_doi, safe='/:')}"
+        if t.prefetched_openalex_work is not None:
+            data = t.prefetched_openalex_work
         else:
-            return res
+            if t.external_id and "openalex.org/" in t.external_id:
+                api_url = f"https://api.openalex.org/works/{t.external_id.rstrip('/').split('/')[-1]}"
+            elif ctx.cleaned_doi:
+                api_url = f"https://api.openalex.org/works/https://doi.org/{quote(ctx.cleaned_doi, safe='/:')}"
+            else:
+                return res
 
-        r = ctx.session.get(api_url, params={"mailto": ctx.http_cfg.mailto}, timeout=min(ctx.http_cfg.timeout_seconds, 18))
-        if r.status_code == 429:
-            raise ApiRateLimitError(self.name, api_url)
-        if r.status_code != 200:
-            return res
-
-        data = safe_json(r)
+            r = ctx.session.get(
+                api_url,
+                params={"mailto": ctx.http_cfg.mailto},
+                timeout=(ctx.http_cfg.connect_timeout_seconds, min(ctx.http_cfg.read_timeout_seconds, 15.0)),
+            )
+            if r.status_code == 429:
+                raise QuotaExhaustedError(self.name, api_url, retry_after=r.headers.get("Retry-After"))
+            if r.status_code != 200:
+                return res
+            data = safe_json(r)
         res.meta.openalex_id = data.get("id")
         res.meta.abstract = reconstruct_abstract(data.get("abstract_inverted_index"))
         res.meta.language = data.get("language")
@@ -66,6 +77,11 @@ class OpenAlexSource(BaseSource):
         res.meta.oa_status = oa.get("oa_status")
         res.meta.oa_url = oa.get("oa_url")
         res.meta.biblio = data.get("biblio") or {}
+        for key, val in extract_openalex_work_enrichment(data).items():
+            if val is not None:
+                setattr(res.meta, key, val)
+        if jel := extract_jel_codes(res.meta.abstract):
+            res.meta.jel_codes = merge_semicolon_values(res.meta.jel_codes, jel)
 
         ids = data.get("ids") or {}
         if ids.get("pmcid") and (m := re.search(r"(PMC\d+)", str(ids["pmcid"]), flags=re.IGNORECASE)):
@@ -112,7 +128,7 @@ class UnpaywallSource(BaseSource):
             timeout=12,
         )
         if r.status_code == 429:
-            raise ApiRateLimitError(self.name, unpaywall_url)
+            raise QuotaExhaustedError(self.name, unpaywall_url, retry_after=r.headers.get("Retry-After"))
         if r.status_code != 200:
             return res
 
@@ -123,6 +139,62 @@ class UnpaywallSource(BaseSource):
         res.pdf_urls = _dedup([loc["url_for_pdf"] for loc in locs if loc.get("url_for_pdf")])
         res.landing_urls = _dedup([loc["url_for_landing_page"] for loc in locs if loc.get("url_for_landing_page")])
         return res
+
+
+def extract_crossref_message(
+    msg: dict[str, Any],
+    meta: PublicationMetadata,
+) -> tuple[list[str], list[str], list[str]]:
+    """Populate `meta` from a Crossref `message` dict and return `(pdf_urls, xml_urls, landing_urls)`."""
+    pdfs, xmls, landings = [], [], []
+    for link in msg.get("link") or ():
+        if not isinstance(link, dict):
+            continue
+        url = (link.get("URL") or "").strip()
+        ct = (link.get("content-type") or "").lower()
+        if not url.startswith("http"):
+            continue
+        if "pdf" in ct or url.lower().endswith(".pdf"):
+            pdfs.append(url)
+        elif "xml" in ct or "plain" in ct:
+            xmls.append(url)
+        elif "html" in ct or ct == "unspecified":
+            landings.append(url)
+
+    if c_doi := clean_doi(msg.get("DOI")):
+        meta.doi = meta.doi or c_doi
+    if abs_txt := clean_abstract(msg.get("abstract")):
+        meta.abstract = meta.abstract or abs_txt
+    if subjects := msg.get("subject"):
+        meta.keywords = merge_semicolon_values(
+            meta.keywords,
+            subjects if isinstance(subjects, list) else [str(subjects)],
+        )
+    if pub := clean_text(msg.get("publisher")):
+        meta.publisher = meta.publisher or pub
+    if isinstance(isbns := msg.get("ISBN"), list) and isbns:
+        meta.isbn = meta.isbn or (clean_text(str(isbns[0])) or None)
+    if isinstance(issns := msg.get("ISSN"), list) and issns:
+        meta.issn = meta.issn or normalize_issn(str(issns[0])) or (clean_text(str(issns[0])) or None)
+    if isinstance(ref_cnt := msg.get("references-count"), int) and meta.reference_count is None:
+        meta.reference_count = ref_cnt
+    if isinstance(licenses := msg.get("license"), list) and licenses and isinstance(licenses[0], dict):
+        meta.license = meta.license or (clean_text(licenses[0].get("URL")) or None)
+    if isinstance(funders := msg.get("funder"), list):
+        grant_parts: list[str] = []
+        for f in funders:
+            if not isinstance(f, dict):
+                continue
+            fname = clean_text(f.get("name"))
+            awards = [clean_text(str(a)) for a in (f.get("award") or ()) if clean_text(str(a))]
+            if fname and awards:
+                grant_parts.append(f"{fname} ({', '.join(awards)})")
+            elif fname:
+                grant_parts.append(fname)
+        meta.grants = merge_semicolon_values(meta.grants, grant_parts)
+    if jel := extract_jel_codes(meta.abstract):
+        meta.jel_codes = merge_semicolon_values(meta.jel_codes, jel)
+    return _dedup(pdfs), _dedup(xmls), _dedup(landings)
 
 
 @register_source
@@ -146,28 +218,12 @@ class CrossrefSource(BaseSource):
             timeout=12,
         )
         if r.status_code == 429:
-            raise ApiRateLimitError(self.name, crossref_url)
+            raise QuotaExhaustedError(self.name, crossref_url, retry_after=r.headers.get("Retry-After"))
         if r.status_code != 200:
             return res
 
         msg = safe_json(r).get("message") or {}
-        pdfs, xmls, landings = [], [], []
-        for link in msg.get("link") or ():
-            if not isinstance(link, dict):
-                continue
-            url = (link.get("URL") or "").strip()
-            ct = (link.get("content-type") or "").lower()
-            if not url.startswith("http"):
-                continue
-            if "pdf" in ct or url.lower().endswith(".pdf"):
-                pdfs.append(url)
-            elif "xml" in ct or "plain" in ct:
-                xmls.append(url)
-            elif "html" in ct or ct == "unspecified":
-                landings.append(url)
-
-        res.pdf_urls, res.xml_urls, res.landing_urls = _dedup(pdfs), _dedup(xmls), _dedup(landings)
-        res.meta.abstract = clean_abstract(msg.get("abstract"))
+        res.pdf_urls, res.xml_urls, res.landing_urls = extract_crossref_message(msg, res.meta)
         return res
 
 
@@ -203,15 +259,10 @@ class SemanticScholarSource(BaseSource):
     phase = "extended"
     priority = 35
 
-    def __init__(self) -> None:
-        self._rate_limited_until = 0.0
-
     def fetch(self, ctx: SourceContext) -> SourceResult:
         res = SourceResult(source_name=self.name)
-        if time.time() < self._rate_limited_until:
-            return res
 
-        fields = "title,year,authors,abstract,tldr,openAccessPdf,externalIds,url"
+        fields = "title,year,authors,abstract,tldr,openAccessPdf,externalIds,url,fieldsOfStudy,s2FieldsOfStudy,referenceCount"
         headers = {"x-api-key": str(ctx.source_cfg["api_key"])} if ctx.source_cfg.get("api_key") else {}
         pdfs, landings = [], []
 
@@ -224,11 +275,28 @@ class SemanticScholarSource(BaseSource):
                 aid = str(ext["ArXiv"]).strip()
                 pdfs.append(f"https://arxiv.org/pdf/{aid}.pdf")
                 landings.append(f"https://arxiv.org/abs/{aid}")
+            tldr_obj = paper.get("tldr")
+            if isinstance(tldr_obj, dict) and (tldr_txt := clean_text(tldr_obj.get("text"))):
+                res.meta.tldr = res.meta.tldr or tldr_txt
             cand_abs = clean_abstract(paper.get("abstract"))
-            if not cand_abs and isinstance(paper.get("tldr"), dict):
-                cand_abs = clean_abstract(paper["tldr"].get("text"))
+            if not cand_abs and res.meta.tldr:
+                cand_abs = clean_abstract(res.meta.tldr)
             if cand_abs and not res.meta.abstract:
                 res.meta.abstract = cand_abs
+            if isinstance(ref_cnt := paper.get("referenceCount"), int) and res.meta.reference_count is None:
+                res.meta.reference_count = ref_cnt
+            s2_topics: list[str] = [
+                clean_text(str(f))
+                for f in (paper.get("fieldsOfStudy") or ())
+                if clean_text(str(f))
+            ]
+            for s2f in paper.get("s2FieldsOfStudy") or ():
+                if isinstance(s2f, dict) and (cat := clean_text(s2f.get("category"))):
+                    s2_topics.append(cat)
+            if s2_topics:
+                res.meta.keywords = merge_semicolon_values(res.meta.keywords, s2_topics)
+            if jel := extract_jel_codes(res.meta.abstract):
+                res.meta.jel_codes = merge_semicolon_values(res.meta.jel_codes, jel)
 
         if c_doi := ctx.cleaned_doi:
             s2_doi_url = f"https://api.semanticscholar.org/graph/v1/paper/DOI:{quote(c_doi, safe='')}"
@@ -239,22 +307,20 @@ class SemanticScholarSource(BaseSource):
                 timeout=12,
             )
             if r.status_code == 429:
-                self._rate_limited_until = time.time() + 60.0
-                raise ApiRateLimitError(self.name, s2_doi_url)
+                raise QuotaExhaustedError(self.name, s2_doi_url, retry_after=r.headers.get("Retry-After"))
             if r.status_code == 200:
                 _extract(safe_json(r))
 
-        if not pdfs and len(normalize_title(ctx.target.title)) >= 20 and time.time() >= self._rate_limited_until:
+        if not pdfs and len(normalize_title(ctx.target.title)) >= 20:
             s2_search_url = "https://api.semanticscholar.org/graph/v1/paper/search"
             r = ctx.session.get(
                 s2_search_url,
-                params={"query": ctx.target.title[:180], "limit": 3, "fields": fields},
+                params={"query": ctx.target.title[:180], "limit": "3", "fields": fields},
                 headers=headers,
-                timeout=12,
+                timeout=(ctx.http_cfg.connect_timeout_seconds, min(ctx.http_cfg.read_timeout_seconds, 12.0)),
             )
             if r.status_code == 429:
-                self._rate_limited_until = time.time() + 60.0
-                raise ApiRateLimitError(self.name, s2_search_url)
+                raise QuotaExhaustedError(self.name, s2_search_url, retry_after=r.headers.get("Retry-After"))
             if r.status_code == 200:
                 for item in safe_json(r).get("data") or ():
                     if _s2_title_candidate_matches(ctx.target, item):
@@ -282,7 +348,7 @@ class OpenAireSource(BaseSource):
         openaire_url = "https://api.openaire.eu/search/publications"
         r = ctx.session.get(openaire_url, params={"doi": c_doi, "format": "json"}, timeout=12)
         if r.status_code == 429:
-            raise ApiRateLimitError(self.name, openaire_url)
+            raise QuotaExhaustedError(self.name, openaire_url, retry_after=r.headers.get("Retry-After"))
         if r.status_code != 200:
             return res
 
@@ -327,25 +393,27 @@ class CoreApiSource(BaseSource):
     priority = 45
     requires_doi = True
 
-    def __init__(self) -> None:
-        self._rate_limited_until = 0.0
-
     def fetch(self, ctx: SourceContext) -> SourceResult:
         res = SourceResult(source_name=self.name)
         c_doi = ctx.cleaned_doi
-        if not c_doi or time.time() < self._rate_limited_until:
+        if not c_doi:
             return res
 
         headers = {"Authorization": f"Bearer {ctx.source_cfg['api_key']}"} if ctx.source_cfg.get("api_key") else {}
         core_url = "https://api.core.ac.uk/v3/search/works"
-        r = ctx.session.get(core_url, params={"q": f'doi:"{c_doi}"', "limit": 3}, headers=headers, timeout=12)
+        r = ctx.session.get(
+            core_url,
+            params={"q": f'doi:"{c_doi}"', "limit": "3"},
+            headers=headers,
+            timeout=(ctx.http_cfg.connect_timeout_seconds, min(ctx.http_cfg.read_timeout_seconds, 12.0)),
+        )
         if r.status_code == 429:
-            self._rate_limited_until = time.time() + 90.0
-            raise ApiRateLimitError(self.name, core_url)
+            raise QuotaExhaustedError(self.name, core_url, retry_after=r.headers.get("Retry-After"))
         if r.status_code != 200:
             return res
 
-        pdfs, landings = [], []
+        pdfs: list[str] = []
+        landings: list[str] = []
         for item in safe_json(r).get("results") or ():
             if not isinstance(item, dict):
                 continue

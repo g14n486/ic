@@ -37,6 +37,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--only-sources", default=None, help="Comma-separated list of sources to run exclusively.")
     parser.add_argument("--exclude-sources", default=None, help="Comma-separated list of sources to skip.")
     parser.add_argument("--retry-metadata-only", action="store_true", help="Reprocess only `metadata_only` publications.")
+    parser.add_argument("--retry-not-collected", action="store_true", help="Reprocess only `not_collected` publications.")
     parser.add_argument("--redownload", action="store_true", help="Reprocess already-downloaded publications too.")
     parser.add_argument("--no-playwright", action="store_true", help="Disable Playwright browser fallback.")
     parser.add_argument("--workers", type=int, default=None, help="Override API worker thread count.")
@@ -91,6 +92,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             fl.exclude_sources = _split_csv(args.exclude_sources)
         if args.retry_metadata_only:
             fl.only_metadata_only = True
+            fl.only_missing = True
+        if args.retry_not_collected:
+            fl.only_not_collected = True
             fl.only_missing = True
         if args.redownload:
             fl.only_missing = False

@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any
 
-from academic_core.text import clean_doi, merge_nested_dicts
+from academic_core.text import clean_doi, merge_nested_dicts, merge_semicolon_values
 
 
 @dataclass(slots=True)
@@ -24,6 +25,7 @@ class PublicationTarget:
     authors: str | None = None
     publication_url: str | None = None
     pmcid: str | None = None
+    prefetched_openalex_work: dict[str, Any] | None = None
 
     @property
     def cleaned_doi(self) -> str | None:
@@ -40,12 +42,53 @@ class PublicationTarget:
         return str(self.year_int) if self.year_int is not None else "unknown_year"
 
 
+_FILL_IF_MISSING_ATTRS: tuple[str, ...] = (
+    "doi",
+    "isbn",
+    "issn",
+    "publisher",
+    "primary_topic",
+    "topics",
+    "sdgs",
+    "fwci",
+    "reference_count",
+    "referenced_works",
+    "grants",
+    "license",
+    "oa_version",
+    "tldr",
+    "author_affiliations",
+    "oa_url",
+    "openalex_id",
+    "pmcid",
+    "arxiv_id",
+)
+_MERGE_SEMICOLON_ATTRS: tuple[str, ...] = ("keywords", "jel_codes")
+
+
 @dataclass(slots=True)
 class PublicationMetadata:
     """Unified bibliographic metadata + source provenance with non-destructive merging."""
 
     abstract: str | None = None
     abstract_source: str | None = None
+    doi: str | None = None
+    keywords: str | None = None
+    isbn: str | None = None
+    issn: str | None = None
+    publisher: str | None = None
+    primary_topic: str | None = None
+    topics: str | None = None
+    sdgs: str | None = None
+    fwci: float | None = None
+    reference_count: int | None = None
+    referenced_works: str | None = None
+    grants: str | None = None
+    license: str | None = None
+    oa_version: str | None = None
+    tldr: str | None = None
+    author_affiliations: str | None = None
+    jel_codes: str | None = None
     language: str | None = None
     language_source: str | None = None
     is_oa: bool | None = None
@@ -89,9 +132,16 @@ class PublicationMetadata:
         if not self.oa_status and incoming.oa_status:
             self.oa_status = incoming.oa_status
             self.oa_status_source = incoming.oa_status_source
-        for attr in ("oa_url", "openalex_id", "pmcid", "arxiv_id"):
-            if not getattr(self, attr) and getattr(incoming, attr):
+        for attr in _FILL_IF_MISSING_ATTRS:
+            if (getattr(self, attr) is None and getattr(incoming, attr) is not None) or (
+                not getattr(self, attr) and getattr(incoming, attr)
+            ):
                 setattr(self, attr, getattr(incoming, attr))
+
+        for attr in _MERGE_SEMICOLON_ATTRS:
+            merged_val = merge_semicolon_values(getattr(self, attr), getattr(incoming, attr))
+            if merged_val:
+                setattr(self, attr, merged_val)
 
         if incoming.biblio:
             before = dict(self.biblio)
@@ -133,10 +183,22 @@ class SourceResult:
     xml_urls: list[str] = field(default_factory=list)
     landing_urls: list[str] = field(default_factory=list)
     meta: PublicationMetadata = field(default_factory=PublicationMetadata)
+    skipped_reason: str | None = None
 
     @property
     def has_anything(self) -> bool:
-        return bool(self.pdf_urls or self.xml_urls or self.landing_urls or self.meta.abstract or self.meta.biblio)
+        return bool(
+            self.pdf_urls
+            or self.xml_urls
+            or self.landing_urls
+            or self.meta.doi
+            or self.meta.abstract
+            or self.meta.keywords
+            or self.meta.isbn
+            or self.meta.publisher
+            or self.meta.tldr
+            or self.meta.biblio
+        )
 
 
 @dataclass(slots=True)
@@ -148,6 +210,7 @@ class CandidateBundle:
     landing_urls: list[str] = field(default_factory=list)
     url_sources: dict[str, str] = field(default_factory=dict)
     meta: PublicationMetadata = field(default_factory=PublicationMetadata)
+    skipped_sources: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -172,9 +235,12 @@ class DownloadResult:
     content_type: str | None = None
     detected_format: str = "unknown"
     raw_bytes: bytes = b""
+    byte_size: int = 0
+    staging_path: Path | None = None
     sha256: str | None = None
     error: str | None = None
     rate_limited: bool = False
+    skipped_sources: list[tuple[str, str]] = field(default_factory=list)
     download_source: str | None = None
     download_method: str | None = None
     discovered_landings: list[str] = field(default_factory=list)

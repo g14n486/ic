@@ -14,15 +14,28 @@ from difflib import SequenceMatcher
 from pathlib import Path
 from typing import Any
 
-from academic_core.text import clean_abstract, normalize_ascii
+from academic_core.capes_catalog import (
+    detect_file_encoding,
+    discover_capes_catalog_urls,
+    download_capes_year_csv_streaming,
+    ensure_usp_filtered_cache,
+    extract_capes_resource_year,
+    load_usp_capes_records,
+    sanitize_local_capes_csv_files,
+)
+from academic_core.text import (
+    clean_abstract,
+    extract_jel_codes,
+    merge_semicolon_values,
+    normalize_ascii,
+)
 
 from ..models import SourceResult
-from .base import BaseSource, SourceContext, safe_json
+from .base import BaseSource, SourceContext
 from .registry import register_source
 
 logger = logging.getLogger(__name__)
 
-_CKAN_SEARCH_URL = "https://dadosabertos.capes.gov.br/api/3/action/package_search"
 _MIN_CAPES_YEAR = 1987
 _EMPTY_VALUES = frozenset({"null", "none", "nan", "não informado", "nao informado"})
 _STOPWORDS = frozenset({
@@ -68,14 +81,7 @@ def _map_language(raw: str | None) -> str | None:
 
 
 def _extract_year_from_resource(name: str, url: str) -> int | None:
-    for text in (url, name):
-        if not text:
-            continue
-        if m := re.search(r"(?:dados_|_)((?:19|20)\d{2})(?:\.csv)?$", text, flags=re.IGNORECASE):
-            return int(m.group(1))
-        if m := re.search(r"btd-((?:19|20)\d{2})-", text, flags=re.IGNORECASE):
-            return int(m.group(1))
-    return None
+    return extract_capes_resource_year(name, url)
 
 
 def _first_non_empty(row: dict[str, Any], *keys: str) -> str:
@@ -176,49 +182,176 @@ class _YearIndex:
         return best_entry
 
 
-def _build_year_index(csv_path: Path) -> _YearIndex:
-    for encoding in ("utf-8-sig", "latin-1"):
-        index = _YearIndex()
-        try:
-            with csv_path.open("r", encoding=encoding, newline="") as fh:
-                first_line = fh.readline()
-                if not first_line:
-                    return index
-                delim = ";" if first_line.count(";") >= first_line.count(",") else ","
-                fh.seek(0)
-                for row in csv.DictReader(fh, delimiter=delim):
-                    if not row:
-                        continue
-                    title = _first_non_empty(row, "TituloTese", "NM_PRODUCAO", "TITULO_TESE")
-                    norm_title = normalize_ascii(title)
-                    if len(norm_title) < 12:
-                        continue
-                    author = _first_non_empty(row, "Autor", "NM_DISCENTE", "AUTOR")
-                    index.add(
-                        _CapesEntry(
-                            norm_title=norm_title,
-                            title=title,
-                            author=author,
-                            norm_author=normalize_ascii(author),
-                            abstract=_first_non_empty(row, "ResumoTese", "DS_RESUMO", "RESUMO_TESE"),
-                            language=_first_non_empty(row, "Idioma", "NM_IDIOMA", "IDIOMA"),
-                            fulltext_url=_first_non_empty(row, "URLTextoCompleto", "DS_URL_TEXTO_COMPLETO", "URL_TEXTO_COMPLETO"),
-                            ies=_first_non_empty(row, "SiglaIes", "SG_ENTIDADE_ENSINO", "NomeIes", "NM_ENTIDADE_ENSINO"),
-                            program=_first_non_empty(row, "NomePrograma", "NM_PROGRAMA"),
-                            level=_first_non_empty(row, "Nivel", "NM_GRAU_ACADEMICO", "NM_SUBTIPO_PRODUCAO"),
-                            defense_date=_first_non_empty(row, "DataDefesa", "DT_TITULACAO"),
-                            pages=_first_non_empty(row, "NumeroPaginas", "NR_PAGINAS"),
-                            keywords=_first_non_empty(row, "PalavrasChave", "DS_PALAVRA_CHAVE"),
-                            area=_first_non_empty(row, "AreaConhecimento", "NM_AREA_CONHECIMENTO", "AreaAvaliacao"),
-                        )
-                    )
-            return index
-        except UnicodeDecodeError:
+def _entry_author_matches(entry: _CapesEntry, author_surnames: set[str]) -> bool:
+    return bool(author_surnames and entry.norm_author and (author_surnames & set(entry.norm_author.split())))
+
+
+def _entry_ies_matches(entry: _CapesEntry, norm_ies: str) -> bool:
+    return not norm_ies or norm_ies in normalize_ascii(entry.ies)
+
+
+def _score_capes_candidate(
+    entry: _CapesEntry,
+    norm_q: str,
+    author_surnames: set[str],
+    min_similarity: float,
+) -> tuple[float, _CapesEntry] | None:
+    if norm_q == entry.norm_title:
+        has_author = _entry_author_matches(entry, author_surnames)
+        bonus = 1.0 + (0.08 if has_author else 0.0) + (0.02 if entry.abstract else 0.0)
+        return bonus, entry
+    ratio = SequenceMatcher(None, norm_q, entry.norm_title).ratio()
+    has_author = _entry_author_matches(entry, author_surnames)
+    if ratio >= (0.80 if has_author else min_similarity):
+        return ratio + (0.08 if has_author else 0.0) + (0.02 if entry.abstract else 0.0), entry
+    return None
+
+
+def _build_usp_year_index(cache_dir: Path, year: int) -> _YearIndex | None:
+    """Build per-year title index solely from compact USP JSONL cache."""
+    csv_path = cache_dir / f"capes_{year}.csv"
+    jsonl_path = cache_dir / "usp_filtered" / f"capes_usp_{year}.jsonl"
+    if csv_path.exists() and csv_path.stat().st_size > 0 and (
+        not jsonl_path.exists() or csv_path.stat().st_mtime > jsonl_path.stat().st_mtime
+    ):
+        ensure_usp_filtered_cache(csv_path, year)
+    records = load_usp_capes_records(cache_dir, year)
+    if not records and not jsonl_path.exists():
+        return None
+    index = _YearIndex()
+    for rec in records:
+        norm_title = normalize_ascii(rec.title)
+        if len(norm_title) < 12:
             continue
-        except OSError as exc:
-            logger.debug("CAPES: error indexing '%s': %s", csv_path, exc)
-            return _YearIndex()
-    return _YearIndex()
+        author = rec.student_name
+        index.add(
+            _CapesEntry(
+                norm_title=norm_title,
+                title=rec.title,
+                author=author,
+                norm_author=normalize_ascii(author),
+                abstract=rec.abstract,
+                language=rec.language,
+                fulltext_url=rec.fulltext_url,
+                ies=rec.ies_acronym or rec.ies,
+                program=rec.program,
+                level=rec.degree_raw,
+                defense_date=rec.defense_date,
+                pages=str(rec.page_count) if rec.page_count is not None else "",
+                keywords=rec.keywords,
+                area=rec.knowledge_area,
+            )
+        )
+    return index
+
+
+def _stream_search_csv(
+    csv_path: Path,
+    title: str,
+    *,
+    authors: str | None = None,
+    ies_filter: str = "",
+    min_similarity: float = 0.88,
+) -> _CapesEntry | None:
+    """Scan a full CAPES CSV row-by-row in O(1) memory with token-overlap filtering."""
+    norm_q = normalize_ascii(title)
+    if len(norm_q) < 12 or not csv_path.exists():
+        return None
+    q_tokens = set(_extract_tokens(norm_q))
+    if not q_tokens:
+        return None
+    min_overlap = 2 if len(q_tokens) >= 2 else 1
+    author_surnames = _extract_surnames(authors)
+    norm_ies = normalize_ascii(ies_filter)
+    encoding = detect_file_encoding(csv_path)
+
+    best_score = 0.0
+    best_entry: _CapesEntry | None = None
+    try:
+        with csv_path.open("r", encoding=encoding, errors="replace", newline="") as fh:
+            first_line = fh.readline()
+            if not first_line:
+                return None
+            delim = ";" if first_line.count(";") >= first_line.count(",") else ","
+            fh.seek(0)
+            for row in csv.DictReader(fh, delimiter=delim):
+                if not row:
+                    continue
+                row_title = _first_non_empty(row, "TituloTese", "NM_PRODUCAO", "TITULO_TESE")
+                norm_title = normalize_ascii(row_title)
+                if len(norm_title) < 12:
+                    continue
+                if norm_title != norm_q and len(q_tokens & set(_extract_tokens(norm_title))) < min_overlap:
+                    continue
+                ies_val = _first_non_empty(row, "SiglaIes", "SG_ENTIDADE_ENSINO", "NomeIes", "NM_ENTIDADE_ENSINO")
+                if norm_ies and norm_ies not in normalize_ascii(ies_val):
+                    continue
+                author = _first_non_empty(row, "Autor", "NM_DISCENTE", "AUTOR")
+                entry = _CapesEntry(
+                    norm_title=norm_title,
+                    title=row_title,
+                    author=author,
+                    norm_author=normalize_ascii(author),
+                    abstract=_first_non_empty(row, "ResumoTese", "DS_RESUMO", "RESUMO_TESE"),
+                    language=_first_non_empty(row, "Idioma", "NM_IDIOMA", "IDIOMA"),
+                    fulltext_url=_first_non_empty(row, "URLTextoCompleto", "DS_URL_TEXTO_COMPLETO", "URL_TEXTO_COMPLETO"),
+                    ies=ies_val,
+                    program=_first_non_empty(row, "NomePrograma", "NM_PROGRAMA"),
+                    level=_first_non_empty(row, "Nivel", "NM_GRAU_ACADEMICO", "NM_SUBTIPO_PRODUCAO"),
+                    defense_date=_first_non_empty(row, "DataDefesa", "DT_TITULACAO"),
+                    pages=_first_non_empty(row, "NumeroPaginas", "NR_PAGINAS"),
+                    keywords=_first_non_empty(row, "PalavrasChave", "DS_PALAVRA_CHAVE"),
+                    area=_first_non_empty(row, "AreaConhecimento", "NM_AREA_CONHECIMENTO", "AreaAvaliacao"),
+                )
+                if scored := _score_capes_candidate(entry, norm_q, author_surnames, min_similarity):
+                    score, cand = scored
+                    if score > best_score:
+                        best_score, best_entry = score, cand
+    except OSError as exc:
+        logger.debug("CAPES: error streaming '%s': %s", csv_path, exc)
+    return best_entry
+
+
+def _build_year_index(csv_path: Path) -> _YearIndex:
+    encoding = detect_file_encoding(csv_path)
+    index = _YearIndex()
+    try:
+        with csv_path.open("r", encoding=encoding, errors="replace", newline="") as fh:
+            first_line = fh.readline()
+            if not first_line:
+                return index
+            delim = ";" if first_line.count(";") >= first_line.count(",") else ","
+            fh.seek(0)
+            for row in csv.DictReader(fh, delimiter=delim):
+                if not row:
+                    continue
+                title = _first_non_empty(row, "TituloTese", "NM_PRODUCAO", "TITULO_TESE")
+                norm_title = normalize_ascii(title)
+                if len(norm_title) < 12:
+                    continue
+                author = _first_non_empty(row, "Autor", "NM_DISCENTE", "AUTOR")
+                index.add(
+                    _CapesEntry(
+                        norm_title=norm_title,
+                        title=title,
+                        author=author,
+                        norm_author=normalize_ascii(author),
+                        abstract=_first_non_empty(row, "ResumoTese", "DS_RESUMO", "RESUMO_TESE"),
+                        language=_first_non_empty(row, "Idioma", "NM_IDIOMA", "IDIOMA"),
+                        fulltext_url=_first_non_empty(row, "URLTextoCompleto", "DS_URL_TEXTO_COMPLETO", "URL_TEXTO_COMPLETO"),
+                        ies=_first_non_empty(row, "SiglaIes", "SG_ENTIDADE_ENSINO", "NomeIes", "NM_ENTIDADE_ENSINO"),
+                        program=_first_non_empty(row, "NomePrograma", "NM_PROGRAMA"),
+                        level=_first_non_empty(row, "Nivel", "NM_GRAU_ACADEMICO", "NM_SUBTIPO_PRODUCAO"),
+                        defense_date=_first_non_empty(row, "DataDefesa", "DT_TITULACAO"),
+                        pages=_first_non_empty(row, "NumeroPaginas", "NR_PAGINAS"),
+                        keywords=_first_non_empty(row, "PalavrasChave", "DS_PALAVRA_CHAVE"),
+                        area=_first_non_empty(row, "AreaConhecimento", "NM_AREA_CONHECIMENTO", "AreaAvaliacao"),
+                    )
+                )
+        return index
+    except OSError as exc:
+        logger.debug("CAPES: error indexing '%s': %s", csv_path, exc)
+        return _YearIndex()
 
 
 class CapesCatalogCache:
@@ -231,6 +364,8 @@ class CapesCatalogCache:
         self._year_locks_guard = threading.Lock()
         self._year_locks: dict[int, threading.Lock] = {}
         self._year_indices: dict[int, _YearIndex | None] = {}
+        self._usp_year_indices: dict[int, _YearIndex | None] = {}
+        self._sanitized_dirs: set[Path] = set()
 
     @staticmethod
     def _resolve_cache_dir(ctx: SourceContext) -> Path:
@@ -247,6 +382,10 @@ class CapesCatalogCache:
     def _catalog_url_for_year(self, ctx: SourceContext, cache_dir: Path, year: int) -> str | None:
         index_file = cache_dir / "catalog_index.json"
         with self._catalog_lock:
+            if cache_dir not in self._sanitized_dirs:
+                sanitize_local_capes_csv_files(cache_dir)
+                self._sanitized_dirs.add(cache_dir)
+
             if not self._catalog_urls and index_file.exists():
                 try:
                     raw = json.loads(index_file.read_text(encoding="utf-8"))
@@ -261,57 +400,63 @@ class CapesCatalogCache:
 
             self._catalog_fetched_remote = True
             try:
-                timeout = max(15, int(ctx.source_cfg.get("catalog_timeout_seconds", 30)))
-                resp = ctx.session.get(_CKAN_SEARCH_URL, params={"q": "catalogo teses dissertacoes", "rows": 25}, timeout=timeout)
-                if resp.status_code == 200:
-                    for pkg in (safe_json(resp).get("result") or {}).get("results") or ():
-                        title = (pkg.get("title") or "").lower()
-                        if "tese" not in title and "disserta" not in title:
-                            continue
-                        for res in pkg.get("resources") or ():
-                            if (res.get("format") or "").strip().upper() != "CSV":
-                                continue
-                            r_url = (res.get("url") or "").strip()
-                            yr = _extract_year_from_resource((res.get("name") or "").strip(), r_url)
-                            if yr and r_url.startswith("http"):
-                                self._catalog_urls[yr] = r_url
-                    if self._catalog_urls:
-                        tmp = index_file.with_suffix(".json.tmp")
-                        tmp.write_text(json.dumps({str(k): v for k, v in sorted(self._catalog_urls.items())}, indent=2), encoding="utf-8")
-                        os.replace(tmp, index_file)
+                discovered = discover_capes_catalog_urls(
+                    ctx.session,
+                    timeout=float(max(15, int(ctx.source_cfg.get("catalog_timeout_seconds", 30)))),
+                )
             except Exception as exc:
-                logger.debug("CAPES: CKAN API lookup failed: %s", exc)
+                logger.debug("CAPES: CKAN catalog discovery failed: %s", exc)
+                discovered = {}
+            if discovered:
+                self._catalog_urls.update(discovered)
+                try:
+                    tmp = index_file.with_suffix(".json.tmp")
+                    tmp.write_text(
+                        json.dumps({str(k): v for k, v in sorted(self._catalog_urls.items())}, indent=2),
+                        encoding="utf-8",
+                    )
+                    os.replace(tmp, index_file)
+                except OSError:
+                    pass
             return self._catalog_urls.get(year)
 
     def _download_year_csv(self, ctx: SourceContext, cache_dir: Path, year: int) -> Path | None:
+        if cache_dir not in self._sanitized_dirs:
+            with self._catalog_lock:
+                if cache_dir not in self._sanitized_dirs:
+                    sanitize_local_capes_csv_files(cache_dir)
+                    self._sanitized_dirs.add(cache_dir)
+
         csv_path = cache_dir / f"capes_{year}.csv"
         if csv_path.exists() and csv_path.stat().st_size > 1024:
             return csv_path
 
         url = self._catalog_url_for_year(ctx, cache_dir, year)
         if not url:
-            return None
+            return csv_path if (csv_path.exists() and csv_path.stat().st_size > 0) else None
 
-        tmp_path = cache_dir / f"capes_{year}.csv.tmp"
-        timeout = max(30, int(ctx.source_cfg.get("download_timeout_seconds", 90)))
-        try:
-            logger.info("CAPES: downloading thesis catalog CSV for %d...", year)
-            with ctx.session.get(url, stream=True, timeout=timeout) as resp:
-                if resp.status_code != 200:
-                    return None
-                with tmp_path.open("wb") as fh:
-                    for chunk in resp.iter_content(chunk_size=131_072):
-                        if chunk:
-                            fh.write(chunk)
-            if tmp_path.stat().st_size <= 1024:
-                tmp_path.unlink(missing_ok=True)
-                return None
-            os.replace(tmp_path, csv_path)
-            return csv_path
-        except Exception as exc:
-            logger.debug("CAPES: failed downloading CSV %d: %s", year, exc)
-            tmp_path.unlink(missing_ok=True)
-            return None
+        return download_capes_year_csv_streaming(
+            ctx.session,
+            url,
+            csv_path,
+            connect_timeout=float(ctx.http_cfg.connect_timeout_seconds),
+            read_timeout=float(max(30, int(ctx.source_cfg.get("download_timeout_seconds", 90)))),
+        )
+
+    def get_usp_year_index(self, ctx: SourceContext, year: int) -> _YearIndex | None:
+        if year in self._usp_year_indices:
+            return self._usp_year_indices[year]
+        with self._get_year_lock(year):
+            if year in self._usp_year_indices:
+                return self._usp_year_indices[year]
+            cache_dir = self._resolve_cache_dir(ctx)
+            jsonl_path = cache_dir / "usp_filtered" / f"capes_usp_{year}.jsonl"
+            csv_path = cache_dir / f"capes_{year}.csv"
+            if not jsonl_path.exists() and not (csv_path.exists() and csv_path.stat().st_size > 0):
+                self._download_year_csv(ctx, cache_dir, year)
+            idx = _build_usp_year_index(cache_dir, year)
+            self._usp_year_indices[year] = idx
+            return idx
 
     def get_year_index(self, ctx: SourceContext, year: int) -> _YearIndex | None:
         if year in self._year_indices:
@@ -328,6 +473,9 @@ class CapesCatalogCache:
 _SHARED_CAPES_CACHE = CapesCatalogCache()
 
 
+_CAPES_ELIGIBLE_CATEGORIES = frozenset({"thesis-dissertation", "repository-paper", "other"})
+
+
 @register_source
 class CapesCatalogSource(BaseSource):
     name = "capes"
@@ -340,6 +488,9 @@ class CapesCatalogSource(BaseSource):
         self.cache = cache or _SHARED_CAPES_CACHE
 
     def can_handle(self, ctx: SourceContext) -> bool:
+        cat = (ctx.target.publication_category or "").strip().lower()
+        if cat and cat not in _CAPES_ELIGIBLE_CATEGORIES:
+            return False
         yr = ctx.target.year_int
         return bool(yr and yr >= _MIN_CAPES_YEAR and len(normalize_ascii(ctx.target.title)) >= 12)
 
@@ -349,21 +500,43 @@ class CapesCatalogSource(BaseSource):
         if not year:
             return res
 
-        index = self.cache.get_year_index(ctx, year)
-        if index is None:
-            return res
+        ies_filter = str(ctx.source_cfg.get("ies_filter", "") or "")
+        usp_only = bool(ctx.source_cfg.get("usp_only", True))
+        min_sim = float(ctx.source_cfg.get("min_title_similarity", 0.88))
+        norm_ies = normalize_ascii(ies_filter)
+        wants_usp = (not norm_ies) or ("usp" in norm_ies) or ("sao paulo" in norm_ies)
 
-        match = index.search(
-            ctx.target.title,
-            authors=ctx.target.authors,
-            ies_filter=str(ctx.source_cfg.get("ies_filter", "") or ""),
-            min_similarity=float(ctx.source_cfg.get("min_title_similarity", 0.88)),
-        )
+        match: _CapesEntry | None = None
+        if wants_usp:
+            usp_index = self.cache.get_usp_year_index(ctx, year)
+            if usp_index is not None:
+                match = usp_index.search(
+                    ctx.target.title,
+                    authors=ctx.target.authors,
+                    ies_filter=ies_filter,
+                    min_similarity=min_sim,
+                )
+
+        if match is None and (not usp_only or not wants_usp):
+            csv_path = self.cache._download_year_csv(ctx, self.cache._resolve_cache_dir(ctx), year)
+            if csv_path is not None:
+                match = _stream_search_csv(
+                    csv_path,
+                    ctx.target.title,
+                    authors=ctx.target.authors,
+                    ies_filter=ies_filter,
+                    min_similarity=min_sim,
+                )
+
         if match is None:
             return res
 
         res.meta.abstract = clean_abstract(match.abstract)
         res.meta.language = _map_language(match.language)
+        if match.keywords:
+            res.meta.keywords = merge_semicolon_values(res.meta.keywords, re.split(r"[;,]", match.keywords))
+        if jel := extract_jel_codes(res.meta.abstract):
+            res.meta.jel_codes = merge_semicolon_values(res.meta.jel_codes, jel)
         if match.fulltext_url.startswith(("http://", "https://")):
             if match.fulltext_url.lower().split("?", 1)[0].endswith(".pdf"):
                 res.pdf_urls.append(match.fulltext_url)

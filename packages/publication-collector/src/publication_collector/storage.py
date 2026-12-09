@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import os
 import re
+import shutil
 from pathlib import Path
 
 from academic_core.text import clean_doi
@@ -79,10 +81,14 @@ def save_raw_publication(
     work_type: str | None = None,
     detected_format: str,
     raw_bytes: bytes,
+    staging_path: Path | None = None,
     raw_cache_dir: Path,
     save_raw: bool = True,
 ) -> Path | None:
-    if not save_raw or not raw_bytes:
+    has_staging = staging_path is not None and staging_path.exists()
+    if not save_raw or (not raw_bytes and not has_staging):
+        if has_staging and staging_path is not None:
+            staging_path.unlink(missing_ok=True)
         return None
     stem = make_doi_filename_stem(doi, openalex_id=openalex_id, publication_id=publication_id)
     ext = _EXT_MAP.get(detected_format, ".bin")
@@ -90,5 +96,11 @@ def save_raw_publication(
     target_dir = raw_cache_dir / (year_folder or "unknown_year") / folder
     target_dir.mkdir(parents=True, exist_ok=True)
     target = target_dir / f"{stem}{ext}"
+    if has_staging and staging_path is not None:
+        try:
+            os.replace(staging_path, target)
+        except OSError:
+            shutil.move(str(staging_path), str(target))
+        return target
     target.write_bytes(raw_bytes)
     return target

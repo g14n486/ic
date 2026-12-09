@@ -6,12 +6,19 @@ import hashlib
 import logging
 import threading
 import time
+import uuid
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
+from urllib.parse import urlparse
 
 import requests
-from academic_core.http import HostCircuitBreaker
+from academic_core.http import (
+    HostCircuitBreaker,
+    ServiceQuotaGuard,
+    classify_request_exception_reason,
+)
+from requests.adapters import HTTPAdapter
 
 from .browser import PlaywrightFetcher
 from .config import PlaywrightSettings, PubHttpSettings
@@ -25,14 +32,18 @@ from .models import (
 from .sources import SourceRegistry, derive_publisher_candidates
 from .validation import (
     detect_format,
+    extract_html_metadata,
     extract_meta_refresh_url,
     extract_pdf_links,
     validate_article_html,
     validate_xml_or_txt,
 )
 
+cffi_requests: Any = None
 try:
-    from curl_cffi import requests as cffi_requests  # type: ignore[import-not-found]
+    from curl_cffi import requests as _cffi_requests
+
+    cffi_requests = _cffi_requests
 except ImportError:
     cffi_requests = None
 
@@ -51,6 +62,10 @@ class _RawFetch:
     raw_bytes: bytes
     error: str | None
     phase: str
+    byte_size: int = 0
+    sha256: str | None = None
+    staging_path: Path | None = None
+    head_bytes: bytes = b""
 
 
 class ArticleDownloader:
@@ -63,14 +78,25 @@ class ArticleDownloader:
         *,
         sources_cfg: dict[str, dict[str, Any]] | None = None,
         circuit_breaker: HostCircuitBreaker | None = None,
+        quota_guard: ServiceQuotaGuard | None = None,
         cache_dir: Path | None = None,
+        staging_dir: Path | None = None,
         rate_limited_sources: set[str] | None = None,
         rate_limit_lock: threading.Lock | None = None,
     ) -> None:
         self.cfg = cfg
         self.pw_cfg = pw_cfg or PlaywrightSettings(enabled=False)
+        self.staging_dir = staging_dir
         self.circuit_breaker = circuit_breaker or HostCircuitBreaker()
+        self.quota_guard = quota_guard or ServiceQuotaGuard(
+            default_delay_seconds=cfg.request_delay_seconds,
+            safety_reserve_remaining=getattr(cfg, "safety_reserve_remaining", 5),
+            max_requests_per_source=getattr(cfg, "max_requests_per_source", 0),
+        )
         self.session = requests.Session()
+        adapter = HTTPAdapter(pool_connections=32, pool_maxsize=32)
+        self.session.mount("https://", adapter)
+        self.session.mount("http://", adapter)
         self.session.headers.update({
             "User-Agent": cfg.user_agent,
             "Accept": "application/pdf,text/html,application/xhtml+xml,application/xml,text/plain;q=0.9,*/*;q=0.8",
@@ -84,52 +110,120 @@ class ArticleDownloader:
             cache_dir=cache_dir,
             rate_limited_sources=rate_limited_sources,
             rate_limit_lock=rate_limit_lock,
+            circuit_breaker=self.circuit_breaker,
+            quota_guard=self.quota_guard,
         )
         self.playwright = PlaywrightFetcher(self.pw_cfg, user_agent=cfg.user_agent, max_download_bytes=cfg.max_download_bytes)
-        self._last_ts = 0.0
+        self._host_lock = threading.Lock()
+        self._host_next_ts: dict[str, float] = {}
 
     def close(self) -> None:
         self.session.close()
         self.playwright.close()
 
-    def _throttle(self) -> None:
-        wait = self.cfg.request_delay_seconds - (time.time() - self._last_ts)
+    def _throttle(self, url: str = "") -> None:
+        delay = float(self.cfg.request_delay_seconds)
+        if delay <= 0:
+            return
+        host = (urlparse(url).netloc or "").lower() or "_default"
+        with self._host_lock:
+            now = time.monotonic()
+            slot = max(now, self._host_next_ts.get(host, 0.0))
+            self._host_next_ts[host] = slot + delay
+            wait = slot - now
         if wait > 0:
             time.sleep(wait)
 
     def fetch_http(self, url: str, *, extra_headers: dict[str, str] | None = None) -> _RawFetch:
         if self.circuit_breaker.is_blocked(url):
             return _RawFetch(None, url, None, b"", "Host blocked (consecutive timeouts)", "")
-        for attempt in range(1, self.cfg.max_retries + 1):
+        timeout_pair = (
+            min(float(getattr(self.cfg, "connect_timeout_seconds", 5.0)), float(self.cfg.timeout_seconds)),
+            float(getattr(self.cfg, "read_timeout_seconds", self.cfg.timeout_seconds)),
+        )
+        max_attempts = max(1, min(int(self.cfg.max_retries), 2))
+        for attempt in range(1, max_attempts + 1):
             try:
-                self._throttle()
+                self._throttle(url)
                 with self.session.get(
                     url,
                     headers=extra_headers,
-                    timeout=self.cfg.timeout_seconds,
+                    timeout=timeout_pair,
                     stream=True,
                     allow_redirects=True,
                 ) as resp:
-                    self._last_ts = time.time()
                     ct = resp.headers.get("Content-Type", "")
                     self.circuit_breaker.record_success(url)
                     if resp.status_code not in _OK_STATUSES:
                         return _RawFetch(resp.status_code, resp.url, ct, b"", f"HTTP {resp.status_code}", "")
 
+                    hasher = hashlib.sha256()
+                    head = bytearray()
                     chunks: list[bytes] = []
+                    staged_path: Path | None = None
+                    staged_fh: IO[bytes] | None = None
                     total = 0
-                    for chunk in resp.iter_content(chunk_size=65_536):
-                        if not chunk:
-                            continue
-                        total += len(chunk)
-                        if total > self.cfg.max_download_bytes:
-                            return _RawFetch(resp.status_code, resp.url, ct, b"", f"Exceeded {self.cfg.max_download_bytes} byte limit", "")
-                        chunks.append(chunk)
-                    return _RawFetch(resp.status_code, resp.url, ct, b"".join(chunks), None, "")
+                    try:
+                        for chunk in resp.iter_content(chunk_size=65_536):
+                            if not chunk:
+                                continue
+                            total += len(chunk)
+                            if total > self.cfg.max_download_bytes:
+                                if staged_fh is not None:
+                                    staged_fh.close()
+                                    staged_fh = None
+                                if staged_path is not None:
+                                    staged_path.unlink(missing_ok=True)
+                                return _RawFetch(resp.status_code, resp.url, ct, b"", f"Exceeded {self.cfg.max_download_bytes} byte limit", "")
+                            hasher.update(chunk)
+                            if len(head) < 65_536:
+                                head.extend(chunk[: 65_536 - len(head)])
+                            if staged_fh is None and self.staging_dir is not None and not chunks and b"%PDF-" in chunk[:1024]:
+                                self.staging_dir.mkdir(parents=True, exist_ok=True)
+                                staged_path = self.staging_dir / f"{uuid.uuid4().hex}.part"
+                                staged_fh = staged_path.open("wb")
+                            if staged_fh is not None:
+                                staged_fh.write(chunk)
+                            else:
+                                chunks.append(chunk)
+                        if staged_fh is not None:
+                            staged_fh.close()
+                            staged_fh = None
+                            return _RawFetch(
+                                resp.status_code,
+                                resp.url,
+                                ct,
+                                b"",
+                                None,
+                                "",
+                                byte_size=total,
+                                sha256=hasher.hexdigest(),
+                                staging_path=staged_path,
+                                head_bytes=bytes(head),
+                            )
+                        body = b"".join(chunks)
+                        return _RawFetch(
+                            resp.status_code,
+                            resp.url,
+                            ct,
+                            body,
+                            None,
+                            "",
+                            byte_size=total,
+                            sha256=hasher.hexdigest(),
+                            head_bytes=bytes(head),
+                        )
+                    except Exception:
+                        if staged_fh is not None:
+                            staged_fh.close()
+                        if staged_path is not None:
+                            staged_path.unlink(missing_ok=True)
+                        raise
             except requests.RequestException as exc:
-                self.circuit_breaker.record_failure(url, str(exc))
-                if attempt < self.cfg.max_retries:
-                    time.sleep(self.cfg.retry_backoff_seconds * attempt)
+                reason = classify_request_exception_reason(exc)
+                self.circuit_breaker.record_failure(url, reason)
+                if attempt < max_attempts:
+                    time.sleep(min(float(self.cfg.retry_backoff_seconds), 1.0))
                 else:
                     return _RawFetch(None, url, None, b"", str(exc), "")
         return _RawFetch(None, url, None, b"", "Unknown HTTP error", "")
@@ -138,21 +232,30 @@ class ArticleDownloader:
         if not self.cfg.use_curl_cffi_fallback or cffi_requests is None:
             return _RawFetch(None, url, None, b"", "curl_cffi unavailable", "")
         try:
-            self._throttle()
+            self._throttle(url)
             headers = {
                 "Accept": "application/pdf,text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
                 "Accept-Language": "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7",
                 **(extra_headers or {}),
             }
             resp = cffi_requests.get(url, impersonate="chrome", headers=headers, timeout=self.cfg.timeout_seconds, allow_redirects=True)
-            self._last_ts = time.time()
             ct = resp.headers.get("Content-Type", "")
             if resp.status_code not in _OK_STATUSES:
                 return _RawFetch(resp.status_code, str(resp.url), ct, b"", f"HTTP {resp.status_code} (curl_cffi)", "")
             content = resp.content or b""
             if len(content) > self.cfg.max_download_bytes:
                 return _RawFetch(resp.status_code, str(resp.url), ct, b"", f"Exceeded {self.cfg.max_download_bytes} byte limit", "")
-            return _RawFetch(resp.status_code, str(resp.url), ct, content, None, "")
+            return _RawFetch(
+                resp.status_code,
+                str(resp.url),
+                ct,
+                content,
+                None,
+                "",
+                byte_size=len(content),
+                sha256=hashlib.sha256(content).hexdigest(),
+                head_bytes=content[:65_536],
+            )
         except Exception as exc:
             return _RawFetch(None, url, None, b"", f"curl_cffi error: {str(exc)[:180]}", "")
 
@@ -200,6 +303,7 @@ class _DownloadSession:
         self.valid_html_fallback: DownloadResult | None = None
         self.last_reason: str | None = None
         self.saw_rate_limit: bool = False
+        self.skipped_sources: list[tuple[str, str]] = []
 
     def _queue_playwright(self, url: str | None, *, priority: bool = False) -> None:
         if not url or not url.startswith("http") or url in self.playwright_queue:
@@ -221,11 +325,31 @@ class _DownloadSession:
             return "web_scraper"
         return "api"
 
+    @staticmethod
+    def _has_payload(fetch: _RawFetch) -> bool:
+        return bool(fetch.raw_bytes or (fetch.staging_path is not None and fetch.byte_size > 0))
+
+    @staticmethod
+    def _payload_size(fetch: _RawFetch) -> int:
+        return fetch.byte_size if fetch.byte_size > 0 else len(fetch.raw_bytes)
+
+    @staticmethod
+    def _payload_sample(fetch: _RawFetch) -> bytes:
+        return fetch.raw_bytes or fetch.head_bytes
+
+    @staticmethod
+    def _cleanup_staging(fetch: _RawFetch) -> None:
+        if fetch.staging_path is not None:
+            fetch.staging_path.unlink(missing_ok=True)
+            fetch.staging_path = None
+
     def _build_success(self, fetch: _RawFetch, origin_url: str, fmt: str, reason: str) -> DownloadResult:
+        payload_size = self._payload_size(fetch)
+        digest = fetch.sha256 or hashlib.sha256(fetch.raw_bytes).hexdigest()
         self.attempts.append(AttemptLog(
             url=origin_url, phase=fetch.phase, outcome="success", final_url=fetch.final_url,
             http_status=fetch.status, content_type=fetch.content_type, detected_format=fmt,
-            bytes_received=len(fetch.raw_bytes), reason=reason,
+            bytes_received=payload_size, reason=reason,
         ))
         res = DownloadResult(
             success=True,
@@ -235,7 +359,9 @@ class _DownloadSession:
             content_type=fetch.content_type,
             detected_format=fmt,
             raw_bytes=fetch.raw_bytes,
-            sha256=hashlib.sha256(fetch.raw_bytes).hexdigest(),
+            byte_size=payload_size,
+            staging_path=fetch.staging_path,
+            sha256=digest,
             download_source=self._resolve_source(origin_url or fetch.final_url, fetch.phase),
             meta=self.meta,
         )
@@ -269,11 +395,16 @@ class _DownloadSession:
         self.seen_http.add(cleaned)
 
         fetch = self._fetch_resilient(cleaned, phase)
-        if fetch.error or not fetch.raw_bytes:
+        if fetch.error or not self._has_payload(fetch):
+            self._cleanup_staging(fetch)
             if fetch.status == 429:
                 self.saw_rate_limit = True
+                self.skipped_sources.append((self._resolve_source(cleaned, fetch.phase), "http_429"))
             else:
                 self.last_reason = fetch.error or "Empty response"
+                if fetch.error and ("blocked" in fetch.error.lower() or "timed out" in fetch.error.lower() or "timeout" in fetch.error.lower()):
+                    reason_code = "host_circuit_open" if "blocked" in fetch.error.lower() else "read_timeout"
+                    self.skipped_sources.append((self._resolve_source(cleaned, fetch.phase), reason_code))
             self.attempts.append(AttemptLog(
                 url=cleaned, phase=fetch.phase, outcome="failed", final_url=fetch.final_url,
                 http_status=fetch.status, content_type=fetch.content_type,
@@ -283,15 +414,17 @@ class _DownloadSession:
                 self._queue_playwright(fetch.final_url or cleaned, priority=True)
             return None
 
-        fmt = detect_format(fetch.content_type, fetch.final_url, fetch.raw_bytes)
-        if fmt == "pdf" and len(fetch.raw_bytes) >= _MIN_PDF_BYTES:
+        payload_size = self._payload_size(fetch)
+        fmt = detect_format(fetch.content_type, fetch.final_url, self._payload_sample(fetch))
+        if fmt == "pdf" and payload_size >= _MIN_PDF_BYTES:
             return self._build_success(fetch, cleaned, "pdf", "Valid PDF downloaded")
 
+        self._cleanup_staging(fetch)
         if fmt == "html" and depth < 2:
             self.attempts.append(AttemptLog(
                 url=cleaned, phase=fetch.phase, outcome="rejected", final_url=fetch.final_url,
                 http_status=fetch.status, content_type=fetch.content_type, detected_format=fmt,
-                bytes_received=len(fetch.raw_bytes), reason="PDF URL returned HTML; scanning embedded links",
+                bytes_received=payload_size, reason="PDF URL returned HTML; scanning embedded links",
             ))
             self._queue_playwright(fetch.final_url or cleaned, priority=True)
             for nested in extract_pdf_links(fetch.raw_bytes, fetch.final_url or cleaned)[:3]:
@@ -299,11 +432,11 @@ class _DownloadSession:
                     return res
             return None
 
-        self.last_reason = f"Expected PDF, got {fmt} ({len(fetch.raw_bytes)} bytes)"
+        self.last_reason = f"Expected PDF, got {fmt} ({payload_size} bytes)"
         self.attempts.append(AttemptLog(
             url=cleaned, phase=fetch.phase, outcome="rejected", final_url=fetch.final_url,
             http_status=fetch.status, content_type=fetch.content_type, detected_format=fmt,
-            bytes_received=len(fetch.raw_bytes), reason=self.last_reason,
+            bytes_received=payload_size, reason=self.last_reason,
         ))
         return None
 
@@ -314,11 +447,16 @@ class _DownloadSession:
         self.seen_http.add(cleaned)
 
         fetch = self._fetch_resilient(cleaned, phase)
-        if fetch.error or not fetch.raw_bytes:
+        if fetch.error or not self._has_payload(fetch):
+            self._cleanup_staging(fetch)
             if fetch.status == 429:
                 self.saw_rate_limit = True
+                self.skipped_sources.append((self._resolve_source(cleaned, fetch.phase), "http_429"))
             else:
                 self.last_reason = fetch.error or "Empty response"
+                if fetch.error and ("blocked" in fetch.error.lower() or "timed out" in fetch.error.lower() or "timeout" in fetch.error.lower()):
+                    reason_code = "host_circuit_open" if "blocked" in fetch.error.lower() else "read_timeout"
+                    self.skipped_sources.append((self._resolve_source(cleaned, fetch.phase), reason_code))
             self.attempts.append(AttemptLog(
                 url=cleaned, phase=fetch.phase, outcome="failed", final_url=fetch.final_url,
                 http_status=fetch.status, content_type=fetch.content_type,
@@ -328,9 +466,11 @@ class _DownloadSession:
                 self._queue_playwright(fetch.final_url or cleaned)
             return None
 
-        fmt = detect_format(fetch.content_type, fetch.final_url, fetch.raw_bytes)
-        if fmt == "pdf" and len(fetch.raw_bytes) >= _MIN_PDF_BYTES:
+        payload_size = self._payload_size(fetch)
+        fmt = detect_format(fetch.content_type, fetch.final_url, self._payload_sample(fetch))
+        if fmt == "pdf" and payload_size >= _MIN_PDF_BYTES:
             return self._build_success(fetch, cleaned, "pdf", "Valid PDF returned by landing page")
+        self._cleanup_staging(fetch)
 
         if fmt in ("xml", "txt"):
             ok, reason = validate_xml_or_txt(fetch.raw_bytes, fmt)
@@ -352,6 +492,18 @@ class _DownloadSession:
                 bytes_received=len(fetch.raw_bytes), reason=self.last_reason,
             ))
             return None
+
+        if html_meta := extract_html_metadata(fetch.raw_bytes):
+            incoming_meta = PublicationMetadata(
+                abstract=html_meta.get("abstract"),
+                abstract_source="html_meta" if html_meta.get("abstract") else None,
+                keywords=html_meta.get("keywords"),
+                isbn=html_meta.get("isbn"),
+                issn=html_meta.get("issn"),
+                publisher=html_meta.get("publisher"),
+                jel_codes=html_meta.get("jel_codes"),
+            )
+            self.meta.merge_from(incoming_meta)
 
         if depth < 2 and (meta_target := extract_meta_refresh_url(fetch.raw_bytes, fetch.final_url or cleaned)):
             self.attempts.append(AttemptLog(
@@ -395,8 +547,14 @@ class _DownloadSession:
             "content_negotiation",
             extra_headers={"Accept": "application/pdf, application/xml;q=0.9, text/xml;q=0.8"},
         )
-        if not fetch.error and fetch.raw_bytes and detect_format(fetch.content_type, fetch.final_url, fetch.raw_bytes) == "pdf" and len(fetch.raw_bytes) >= _MIN_PDF_BYTES:
+        if (
+            not fetch.error
+            and self._has_payload(fetch)
+            and detect_format(fetch.content_type, fetch.final_url, self._payload_sample(fetch)) == "pdf"
+            and self._payload_size(fetch) >= _MIN_PDF_BYTES
+        ):
             return self._build_success(fetch, doi_url, "pdf", "PDF via DOI content negotiation")
+        self._cleanup_staging(fetch)
         return None
 
     def _run_playwright(self, fallback_urls: list[str]) -> DownloadResult | None:
@@ -455,6 +613,7 @@ class _DownloadSession:
                 )
                 for u, src in ext.url_sources.items():
                     self.url_sources.setdefault(u, src)
+                self.skipped_sources.extend(ext.skipped_sources)
                 self.meta.merge_from(ext.meta)
 
                 for p_url in ext.pdf_urls:
@@ -478,12 +637,14 @@ class _DownloadSession:
             self.valid_html_fallback.download_method = classify_download_method(self.attempts, True)
             return self.valid_html_fallback
 
-        rate_limited = self.saw_rate_limit or bool(self.dl.registry.rate_limited_sources)
+        dedup_skipped = list(dict.fromkeys(self.skipped_sources))
+        rate_limited = self.saw_rate_limit or bool(dedup_skipped)
         return DownloadResult(
             success=False,
             attempts=list(self.attempts),
             error=None if (rate_limited and not self.last_reason) else (self.last_reason or "Full text unavailable (paywall or empty page)"),
             rate_limited=rate_limited,
+            skipped_sources=dedup_skipped,
             download_method="metadata_only",
             discovered_landings=list(dict.fromkeys(landings)),
             meta=self.meta,

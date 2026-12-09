@@ -10,7 +10,6 @@ from typing import Any
 from urllib.parse import quote, urlparse
 
 import requests
-
 from academic_core.text import clean_doi
 
 from ..config import PubHttpSettings

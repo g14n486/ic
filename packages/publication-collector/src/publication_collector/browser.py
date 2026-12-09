@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import logging
 from pathlib import Path
@@ -80,18 +81,13 @@ class PlaywrightFetcher:
         for attr, method in (("_browser", "close"), ("_pw", "stop")):
             obj = getattr(self, attr, None)
             if obj is not None:
-                try:
+                with contextlib.suppress(Exception):
                     getattr(obj, method)()
-                except Exception:
-                    pass
                 setattr(self, attr, None)
 
     def _capture_attachment_download(self, page: Any, url: str) -> tuple[bytes, str]:
-        with page.expect_download(timeout=self.cfg.timeout_ms) as dl_info:
-            try:
-                page.goto(url, wait_until="commit", timeout=self.cfg.timeout_ms)
-            except Exception:
-                pass
+        with page.expect_download(timeout=self.cfg.timeout_ms) as dl_info, contextlib.suppress(Exception):
+            page.goto(url, wait_until="commit", timeout=self.cfg.timeout_ms)
         dl = dl_info.value
         dl_path = dl.path()
         if dl_path and Path(dl_path).exists():
@@ -203,10 +199,8 @@ class PlaywrightFetcher:
                         attempts.append(AttemptLog(url=url, phase="playwright", outcome="failed", final_url=url, reason=f"Playwright navigation error: {str(nav_exc)[:180]}"))
                         continue
 
-                try:
+                with contextlib.suppress(Exception):
                     page.wait_for_load_state("networkidle", timeout=min(6000, self.cfg.timeout_ms))
-                except Exception:
-                    pass
 
                 if captured_pdf:
                     raw = captured_pdf["bytes"]
@@ -219,10 +213,8 @@ class PlaywrightFetcher:
 
                 final_url = page.url or url
                 page_title = ""
-                try:
+                with contextlib.suppress(Exception):
                     page_title = page.title()
-                except Exception:
-                    pass
                 rendered_html = page.content()
                 raw_html = rendered_html.encode("utf-8", errors="replace")
 
@@ -266,9 +258,7 @@ class PlaywrightFetcher:
                 attempts.append(AttemptLog(url=url, phase="playwright", outcome="failed", final_url=url, reason=f"Unexpected Playwright error: {str(exc)[:180]}"))
             finally:
                 if context is not None:
-                    try:
+                    with contextlib.suppress(Exception):
                         context.close()
-                    except Exception:
-                        pass
 
         return valid_html_fallback, attempts

@@ -29,7 +29,11 @@ class UspBdpiSource(BaseSource):
         if not query:
             return res
 
-        r = ctx.session.get("https://repositorio.usp.br/result.php", params={"search[]": query}, timeout=12)
+        r = ctx.session.get(
+            "https://repositorio.usp.br/result.php",
+            params={"search[]": query},
+            timeout=(min(ctx.http_cfg.connect_timeout_seconds, 5.0), min(ctx.http_cfg.read_timeout_seconds, 12.0)),
+        )
         if r.status_code != 200 or not r.content:
             return res
 
