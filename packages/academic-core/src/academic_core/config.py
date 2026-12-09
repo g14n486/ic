@@ -44,11 +44,23 @@ class WorkspacePaths:
 class HttpSettings:
     user_agent: str
     timeout_seconds: int = 20
-    max_retries: int = 3
-    retry_backoff_seconds: float = 1.5
+    connect_timeout_seconds: float = 5.0
+    read_timeout_seconds: float = 15.0
+    max_retries: int = 1
+    retry_backoff_seconds: float = 0.5
     request_delay_seconds: float = 0.25
     cache_ttl_hours: int = 168
+    max_cache_body_bytes: int = 1_500_000
+    safety_reserve_remaining: int = 5
+    max_requests_per_source: int = 0
     mailto: str = "pesquisa-fea@usp.br"
+
+
+@dataclass(slots=True)
+class EntityResolutionSettings:
+    fuzzy_threshold: float = 0.85
+    runner_up_margin: float = 0.10
+    year_window: int = 10
 
 
 def find_config_file(config_path: str | Path | None = None) -> Path:
@@ -107,13 +119,19 @@ def load_base_config(
             paths.ensure_dirs()
 
         h = raw["http"]
+        timeout_sec = int(h.get("timeout_seconds", 20))
         http = HttpSettings(
             user_agent=str(h["user_agent"]),
-            timeout_seconds=int(h.get("timeout_seconds", 20)),
-            max_retries=int(h.get("max_retries", 3)),
-            retry_backoff_seconds=float(h.get("retry_backoff_seconds", 1.5)),
+            timeout_seconds=timeout_sec,
+            connect_timeout_seconds=float(h.get("connect_timeout_seconds", min(5.0, float(timeout_sec)))),
+            read_timeout_seconds=float(h.get("read_timeout_seconds", min(15.0, float(timeout_sec)))),
+            max_retries=int(h.get("max_retries", 1)),
+            retry_backoff_seconds=float(h.get("retry_backoff_seconds", 0.5)),
             request_delay_seconds=float(h.get("request_delay_seconds", 0.25)),
             cache_ttl_hours=int(h.get("cache_ttl_hours", 168)),
+            max_cache_body_bytes=int(h.get("max_cache_body_bytes", 1_500_000)),
+            safety_reserve_remaining=max(0, int(h.get("safety_reserve_remaining", 5))),
+            max_requests_per_source=max(0, int(h.get("max_requests_per_source", 0))),
             mailto=str(h.get("mailto", "pesquisa-fea@usp.br")),
         )
     except KeyError as exc:
@@ -122,6 +140,16 @@ def load_base_config(
         raise ValueError(f"Invalid configuration value in '{cfg_file}': {exc}") from exc
 
     return paths, http, raw
+
+
+def load_entity_resolution_settings(raw: dict[str, Any]) -> EntityResolutionSettings:
+    """Parse optional `[entity_resolution]` tuning parameters from loaded TOML."""
+    er = raw.get("entity_resolution") or {}
+    return EntityResolutionSettings(
+        fuzzy_threshold=float(er.get("fuzzy_threshold", 0.85)),
+        runner_up_margin=float(er.get("runner_up_margin", 0.10)),
+        year_window=int(er.get("year_window", 10)),
+    )
 
 
 @dataclass(slots=True)

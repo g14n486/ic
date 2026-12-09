@@ -1,6 +1,9 @@
-"""Deterministic consistency scoring in [-1.0, 1.0] for faculty, publications, and mentorships."""
+"""Deterministic consistency scoring in [-1.0, 1.0] and completeness scoring in [0.0, 1.0]."""
 
 from __future__ import annotations
+
+from collections.abc import Mapping
+from typing import Any
 
 _IDENTITY_BASE_WEIGHTS: dict[str, float] = {
     "pinned": 0.80,
@@ -22,6 +25,19 @@ _LEGACY_CONFIDENCE_SCORES: dict[str, float] = {
 def clamp_score(value: float) -> float:
     """Clamp a numeric consistency score to [-1.0, 1.0] and round to 3 decimals."""
     return round(max(-1.0, min(1.0, float(value))), 3)
+
+
+def clamp_unit_score(value: float) -> float:
+    """Clamp a numeric completeness score to [0.0, 1.0] and round to 3 decimals."""
+    return round(max(0.0, min(1.0, float(value))), 3)
+
+
+def _has_text(row: Mapping[str, Any], *keys: str) -> bool:
+    for key in keys:
+        val = row.get(key)
+        if val is not None and str(val).strip():
+            return True
+    return False
 
 
 def legacy_confidence_to_score(label: str | None) -> float | None:
@@ -82,12 +98,13 @@ def compute_publication_consistency_score(
     authoritative_source: bool = True,
     used_fallback_scraper: bool = False,
     title_match_only: bool = False,
+    doi_resolved_by_title: bool = False,
     missing_date: bool = False,
 ) -> float:
     """Compute a publication provenance `consistency_score` in [-1.0, 1.0].
 
     Formula:
-        score = clamp(B_ident + W_author + W_source - P_scraper - P_title_only - P_date, -1.0, 1.0)
+        score = clamp(B_ident + W_author + W_source - P_scraper - P_title_only - P_doi_title - P_date, -1.0, 1.0)
     """
     score = 0.50 if (has_doi or has_institutional_handle) else 0.10
 
@@ -104,10 +121,72 @@ def compute_publication_consistency_score(
         score -= 0.10
     if title_match_only and not has_doi:
         score -= 0.15
+    if doi_resolved_by_title:
+        score -= 0.05
     if missing_date:
         score -= 0.10
 
     return clamp_score(score)
+
+
+def compute_faculty_completeness_score(row: Mapping[str, Any]) -> float:
+    """Compute a faculty profile `completeness_score` in [0.0, 1.0].
+
+    Formula:
+        score = clamp_unit(W_inst + W_ids + W_biblio + W_topics + W_career)
+    """
+    score = 0.0
+    if _has_text(row, "departamento"):
+        score += 0.10
+    if _has_text(row, "titulacao", "categoria_principal", "bio", "email"):
+        score += 0.10
+    if _has_text(row, "openalex_id"):
+        score += 0.15
+    if _has_text(row, "orcid_url"):
+        score += 0.10
+    if _has_text(row, "lattes_url", "repec_url", "google_scholar_url"):
+        score += 0.05
+    if row.get("works_count_openalex") is not None:
+        score += 0.10
+    if row.get("h_index") is not None:
+        score += 0.10
+    if _has_text(row, "primary_topic", "topics_summary"):
+        score += 0.15
+    if _has_text(row, "affiliations_summary", "educations_summary", "employments_summary") or row.get("first_seen_year") is not None:
+        score += 0.15
+    return clamp_unit_score(score)
+
+
+def compute_publication_completeness_score(row: Mapping[str, Any]) -> float:
+    """Compute a publication record `completeness_score` in [0.0, 1.0].
+
+    Formula:
+        score = clamp_unit(W_core + W_ident + W_abstract + W_subjects + W_fulltext + W_impact)
+    """
+    score = 0.0
+    if _has_text(row, "title"):
+        score += 0.08
+    if _has_text(row, "authors", "fea_authors"):
+        score += 0.06
+    if _has_text(row, "publication_date") and _has_text(row, "venue", "publisher"):
+        score += 0.06
+    if _has_text(row, "doi", "isbn", "issn", "openalex_work_id"):
+        score += 0.15
+    if _has_text(row, "abstract"):
+        score += 0.25
+    elif _has_text(row, "tldr"):
+        score += 0.10
+    if _has_text(row, "keywords", "primary_topic", "topics", "jel_codes"):
+        score += 0.15
+    if str(row.get("download_status") or "").strip().lower() == "downloaded":
+        score += 0.15 if row.get("full_text_extracted") else 0.10
+    if (
+        row.get("cited_by_count") is not None
+        or row.get("fwci") is not None
+        or _has_text(row, "referenced_works", "qualis_stratum", "sjr_quartile")
+    ):
+        score += 0.10
+    return clamp_unit_score(score)
 
 
 def compute_mentorship_consistency_score(

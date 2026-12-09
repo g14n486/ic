@@ -5,8 +5,13 @@ from __future__ import annotations
 import json
 import re
 import unicodedata
+from collections.abc import Sequence
 from difflib import SequenceMatcher
 from typing import Any
+
+_ORCID_RE = re.compile(r"(\d{4}-\d{4}-\d{4}-\d{3}[0-9X])", flags=re.IGNORECASE)
+_ROR_RE = re.compile(r"(0[a-z0-9]{6}\d{2})", flags=re.IGNORECASE)
+_OA_ID_RE = re.compile(r"([AWSI]\d+)", flags=re.IGNORECASE)
 
 _TITLE_PREFIXES = (
     r"prof\.?\s*dr\.?\s*",
@@ -169,6 +174,72 @@ def clean_doi(doi: str | None) -> str | None:
     return cleaned if cleaned and "/" in cleaned else None
 
 
+def normalize_issn(issn: str | None) -> str | None:
+    """Normalize an ISSN to canonical `XXXX-XXXX` (uppercase `X` check digit) or `None`."""
+    if not issn:
+        return None
+    compact = re.sub(r"[^0-9xX]", "", str(issn))
+    if len(compact) != 8 or not compact[:7].isdigit():
+        return None
+    last = compact[7].upper()
+    if not (last.isdigit() or last == "X"):
+        return None
+    return f"{compact[:4]}-{compact[4:7]}{last}"
+
+
+def normalize_external_id(provider_code: str, raw_value: str | None) -> str | None:
+    """Normalize and validate an external identifier across scholarly APIs."""
+    cleaned = clean_text(raw_value)
+    if not cleaned:
+        return None
+    if provider_code == "orcid":
+        match = _ORCID_RE.search(cleaned)
+        return match.group(1).upper() if match else None
+    if provider_code == "doi":
+        doi = clean_doi(cleaned)
+        return doi.lower() if doi else None
+    if provider_code in ("openalex_author", "openalex_work", "openalex_source", "openalex_institution"):
+        expected = {
+            "openalex_author": "A",
+            "openalex_work": "W",
+            "openalex_source": "S",
+            "openalex_institution": "I",
+        }[provider_code]
+        tail = cleaned.rstrip("/").split("/")[-1].upper()
+        match = _OA_ID_RE.fullmatch(tail)
+        return match.group(1) if match and match.group(1).startswith(expected) else None
+    if provider_code == "issn":
+        return normalize_issn(cleaned)
+    if provider_code == "ror":
+        match = _ROR_RE.search(cleaned)
+        return match.group(1).lower() if match else None
+    if provider_code == "isbn":
+        isbn = re.sub(r"[^0-9X]", "", cleaned.upper())
+        return isbn or None
+    if provider_code == "lattes":
+        digits = re.sub(r"\D", "", cleaned)
+        return digits if len(digits) == 16 else (cleaned or None)
+    return cleaned
+
+
+def extract_publication_year(value: str | int | None) -> int | None:
+    """Extract a 4-digit publication year in `[1900, 2100]` from an integer or date string."""
+    if value is None:
+        return None
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value if 1900 <= value <= 2100 else None
+    cleaned = clean_text(str(value))
+    if len(cleaned) >= 4 and cleaned[:4].isdigit():
+        yr = int(cleaned[:4])
+        if 1900 <= yr <= 2100:
+            return yr
+    years = extract_years(cleaned)
+    for yr in years:
+        if 1900 <= yr <= 2100:
+            return yr
+    return None
+
+
 def extract_years(text: str | None) -> list[int]:
     if not text:
         return []
@@ -193,6 +264,47 @@ def to_iso_date(value: str | int | None) -> str | None:
     if match := re.match(r"^(19\d{2}|20\d{2})$", text):
         return match.group(1)
     return None
+
+
+def to_precision_date(value: str | int | None) -> tuple[str | None, str | None]:
+    """Convert raw date/year into `(YYYY-MM-DD, precision)` validated against the Gregorian calendar."""
+    from datetime import date as _date
+
+    iso = to_iso_date(value)
+    if not iso:
+        return None, None
+    if re.match(r"^\d{4}-\d{2}-\d{2}$", iso):
+        try:
+            _date.fromisoformat(iso)
+            return iso, "day"
+        except ValueError:
+            return None, None
+    if re.match(r"^\d{4}-\d{2}$", iso):
+        cand = f"{iso}-01"
+        try:
+            _date.fromisoformat(cand)
+            return cand, "month"
+        except ValueError:
+            return None, None
+    if re.match(r"^\d{4}$", iso):
+        yr = int(iso)
+        if 1900 <= yr <= 2100:
+            return f"{yr:04d}-01-01", "year"
+    return None, None
+
+
+def to_strict_utc_timestamp(value: str | None, fallback_iso: str) -> str:
+    """Ensure a string conforms to `YYYY-MM-DDTHH:MM:SSZ` for STRICT `_at` columns."""
+    from datetime import UTC, datetime
+
+    cleaned = clean_text(value)
+    if cleaned:
+        try:
+            parsed = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+            return parsed.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
+        except ValueError:
+            pass
+    return fallback_iso
 
 
 def parse_date_range_iso(text: str | None) -> tuple[str | None, str | None]:
@@ -306,6 +418,56 @@ def normalize_semicolon_names(names: str | None) -> str | None:
             seen_set.add(norm)
             seen.append(norm)
     return "; ".join(seen) if seen else None
+
+
+def merge_semicolon_values(
+    existing: str | None,
+    incoming: str | Sequence[str] | None,
+) -> str | None:
+    """Merge semicolon-delimited strings or sequences, deduplicating case-insensitively."""
+    raw_items: list[str] = []
+    if existing:
+        raw_items.extend(existing.split(";"))
+    if isinstance(incoming, str):
+        raw_items.extend(incoming.split(";"))
+    elif incoming is not None:
+        raw_items.extend(str(item) for item in incoming if item is not None)
+
+    items: list[str] = []
+    seen: set[str] = set()
+    for raw in raw_items:
+        cleaned = clean_text(raw)
+        if not cleaned:
+            continue
+        key = cleaned.lower()
+        if key not in seen:
+            seen.add(key)
+            items.append(cleaned)
+    return "; ".join(items) if items else None
+
+
+_JEL_CONTEXT_RE = re.compile(
+    r"(?:JEL(?:\s+Classification|\s+Codes?|\s+Classifica[çc][ãa]o)?|"
+    r"Classifica[çc][ãa]o\s+JEL)\s*[:\-–]?\s*([^\n.;]+(?:\s*[;,]\s*[A-Z]\d{1,2})*)",
+    flags=re.IGNORECASE,
+)
+_JEL_CODE_RE = re.compile(r"\b([A-Z]\d{2})\b")
+
+
+def extract_jel_codes(text: str | None) -> list[str]:
+    """Extract JEL classification codes (e.g. `C23`, `E52`) only when preceded by JEL context."""
+    if not text or not isinstance(text, str):
+        return []
+    codes: list[str] = []
+    seen: set[str] = set()
+    for match in _JEL_CONTEXT_RE.finditer(text):
+        segment = match.group(1)
+        for code_match in _JEL_CODE_RE.finditer(segment):
+            code = code_match.group(1).upper()
+            if code not in seen:
+                seen.add(code)
+                codes.append(code)
+    return codes
 
 
 _NEWS_VENUE_MARKERS = (
@@ -516,3 +678,97 @@ def has_relevant_academic_domain(
         return None
     joined = " ".join(flat_texts).lower()
     return any(kw in joined for kw in ACADEMIC_DOMAIN_KEYWORDS)
+
+
+def _extract_display_names(items: Any) -> str | None:
+    if not isinstance(items, list):
+        return None
+    names = [
+        clean_text(item.get("display_name"))
+        for item in items
+        if isinstance(item, dict) and clean_text(item.get("display_name"))
+    ]
+    return merge_semicolon_values(None, names)
+
+
+def _extract_grants_summary(grants: Any) -> str | None:
+    if not isinstance(grants, list):
+        return None
+    parts: list[str] = []
+    for grant in grants:
+        if not isinstance(grant, dict):
+            continue
+        funder = clean_text(grant.get("funder_display_name"))
+        award = clean_text(grant.get("award_id"))
+        if funder and award:
+            parts.append(f"{funder} ({award})")
+        elif funder:
+            parts.append(funder)
+    return merge_semicolon_values(None, parts)
+
+
+def _extract_author_affiliations(authorships: Any) -> str | None:
+    if not isinstance(authorships, list):
+        return None
+    affiliations: list[str] = []
+    for authorship in authorships:
+        if not isinstance(authorship, dict):
+            continue
+        for inst in authorship.get("institutions") or ():
+            if not isinstance(inst, dict):
+                continue
+            name = clean_text(inst.get("display_name"))
+            if not name:
+                continue
+            country = clean_text(inst.get("country_code"))
+            affiliations.append(f"{name} ({country})" if country else name)
+    return merge_semicolon_values(None, affiliations)
+
+
+def extract_openalex_work_enrichment(work: dict[str, Any]) -> dict[str, Any]:
+    """Extract rich bibliographic, topical, citation, funding, and affiliation fields from an OpenAlex work."""
+    if not isinstance(work, dict):
+        return {}
+
+    raw_primary = work.get("primary_location")
+    primary_loc: dict[str, Any] = raw_primary if isinstance(raw_primary, dict) else {}
+    raw_best_oa = work.get("best_oa_location")
+    best_oa: dict[str, Any] = raw_best_oa if isinstance(raw_best_oa, dict) else {}
+    raw_source = primary_loc.get("source")
+    source: dict[str, Any] = raw_source if isinstance(raw_source, dict) else {}
+    raw_ids = work.get("ids")
+    ids: dict[str, Any] = raw_ids if isinstance(raw_ids, dict) else {}
+    raw_pt = work.get("primary_topic")
+    primary_topic_node: dict[str, Any] = raw_pt if isinstance(raw_pt, dict) else {}
+
+    issn = clean_text(source.get("issn_l"))
+    if not issn and isinstance(source.get("issn"), list) and source["issn"]:
+        issn = clean_text(source["issn"][0])
+
+    raw_fwci = work.get("fwci")
+    fwci = float(raw_fwci) if isinstance(raw_fwci, (int, float)) else None
+    raw_ref_count = work.get("referenced_works_count")
+    ref_count = int(raw_ref_count) if isinstance(raw_ref_count, int) else None
+
+    ref_ids = [
+        clean_text(str(ref).rstrip("/").split("/")[-1])
+        for ref in (work.get("referenced_works") or ())
+        if clean_text(str(ref))
+    ]
+
+    return {
+        "keywords": _extract_display_names(work.get("keywords")),
+        "primary_topic": clean_text(primary_topic_node.get("display_name")) or None,
+        "topics": _extract_display_names(work.get("topics")),
+        "sdgs": _extract_display_names(work.get("sustainable_development_goals")),
+        "fwci": fwci,
+        "reference_count": ref_count,
+        "referenced_works": merge_semicolon_values(None, ref_ids),
+        "grants": _extract_grants_summary(work.get("grants")),
+        "issn": issn or None,
+        "isbn": clean_text(ids.get("isbn")) or None,
+        "publisher": clean_text(source.get("host_organization_name")) or None,
+        "license": clean_text(best_oa.get("license") or primary_loc.get("license")) or None,
+        "oa_version": clean_text(best_oa.get("version") or primary_loc.get("version")) or None,
+        "author_affiliations": _extract_author_affiliations(work.get("authorships")),
+    }

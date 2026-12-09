@@ -9,7 +9,15 @@ from .config import (
     load_faculty_overrides,
     load_toml,
 )
-from .db import ALL_TABLES, count_tables, ensure_schema, open_sqlite, utc_now_iso
+from .db import (
+    ALL_TABLES,
+    checkpoint_wal,
+    count_tables,
+    ensure_schema,
+    open_sqlite,
+    sqlite_unit_of_work,
+    utc_now_iso,
+)
 from .http import ApiRateLimitError, CachedHttpClient, CachedResponse, HostCircuitBreaker, HttpCache
 from .logging import configure_logging
 from .scoring import (
@@ -30,6 +38,7 @@ __all__ = [
     "HttpCache",
     "HttpSettings",
     "WorkspacePaths",
+    "checkpoint_wal",
     "clamp_score",
     "compute_faculty_consistency_score",
     "compute_mentorship_consistency_score",
@@ -43,5 +52,6 @@ __all__ = [
     "load_toml",
     "open_sqlite",
     "run_database_audit",
+    "sqlite_unit_of_work",
     "utc_now_iso",
 ]
