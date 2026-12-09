@@ -73,3 +73,33 @@ def test_first_id_per_provider_keeps_the_best_ranked_id():
     ).fetchall()
 
     assert first_id_per_provider(rows) == {"orcid": "0000-1", "doi": "10.1/x"}
+
+
+def test_failed_migration_leaves_original_database_intact(tmp_path):
+    import pytest
+
+    db_path = tmp_path / "broken_legacy.sqlite"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE persons (id INTEGER PRIMARY KEY, extras_json TEXT)")
+    conn.execute("INSERT INTO persons VALUES (1, '{}')")
+    conn.commit()
+    conn.close()
+
+    with pytest.raises(sqlite3.Error):
+        migrate_json_v13_database_if_needed(db_path)
+
+    assert not list(tmp_path.glob("*.migrating*"))
+    check = sqlite3.connect(db_path)
+    assert check.execute("SELECT id, extras_json FROM persons").fetchall() == [(1, "{}")]
+    check.close()
+    assert has_json_v13_schema(db_path)
+
+
+def test_migration_is_idempotent_on_already_migrated_database(tmp_path):
+    db_path = tmp_path / "current.sqlite"
+    _create_current_schema_db(db_path)
+    before = db_path.read_bytes()
+
+    assert migrate_v53_database_if_needed(db_path) is None
+    assert migrate_json_v13_database_if_needed(db_path) is None
+    assert db_path.read_bytes() == before
