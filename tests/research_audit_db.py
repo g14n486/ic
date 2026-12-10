@@ -83,6 +83,13 @@ class AuditDatabase:
         )
         self._next_contribution += 1
 
+    def add_source_record(self, work_id: int, source_system: str) -> None:
+        self.conn.execute(
+            "INSERT INTO source_records (subject_type, subject_id, source_system, source_key, first_seen_at, last_seen_at)"
+            " VALUES ('work', ?, ?, ?, ?, ?)",
+            (work_id, source_system, f"work:{work_id}", TIMESTAMP, TIMESTAMP),
+        )
+
     def fail_fulltext(self, work_id: int, source: str, reason: str) -> None:
         self.conn.execute(
             "INSERT INTO collection_tasks (task_id, run_id, pipeline_stage, source_system, task_type, subject_type,"

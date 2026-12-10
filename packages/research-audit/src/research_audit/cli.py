@@ -11,7 +11,7 @@ from pathlib import Path
 
 from academic_core.config import load_base_config
 
-from . import attribution, coverage, gold, identity
+from . import attribution, coverage, gold, identity, rescore
 from .database import file_sha256, open_readonly
 from .gates import GateThresholds, evaluate_gates
 from .report import (
@@ -19,6 +19,7 @@ from .report import (
     render_coverage_report,
     render_identity_report,
     render_precision_report,
+    render_rescore_report,
 )
 
 EXIT_OK = 0
@@ -33,7 +34,7 @@ def _add_db_arguments(parser: argparse.ArgumentParser) -> None:
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(prog="audit-research", description="Read-only research-quality audits.")
+    parser = argparse.ArgumentParser(prog="audit-research", description="Research-quality audits. Read-only, except `rescore --apply`.")
     commands = parser.add_subparsers(dest="command", required=True)
 
     cov = commands.add_parser("coverage", help="Coverage, bias indicators and data-quality report.")
@@ -53,6 +54,11 @@ def build_parser() -> argparse.ArgumentParser:
     _add_db_arguments(ident)
     ident.add_argument("--output", default=None, help="Write the Markdown report here (default: stdout).")
     ident.add_argument("--review-sheet", default=None, help="Write a CSV with blank decision columns for the flagged cases.")
+
+    resc = commands.add_parser("rescore", help="Recompute consistency scores from audit evidence (dry run unless --apply).")
+    _add_db_arguments(resc)
+    resc.add_argument("--output", default=None, help="Write the Markdown report here (default: stdout).")
+    resc.add_argument("--apply", action="store_true", help="Back up the database, then write the new scores.")
 
     sample = commands.add_parser("gold-sample", help="Draw a reproducible sample of attributions to annotate by hand.")
     _add_db_arguments(sample)
@@ -160,6 +166,27 @@ def _run_identity(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _run_rescore(args: argparse.Namespace) -> int:
+    db_path, root = _resolve_database(args)
+    db_sha256 = file_sha256(db_path)
+    with open_readonly(db_path) as conn:
+        plan = rescore.plan_rescore(conn)
+    backup = rescore.apply_rescore(db_path, plan) if args.apply else None
+    if backup:
+        print(f"Backup: {backup}", file=sys.stderr)
+    _emit(
+        render_rescore_report(
+            generated_at=_now_utc(),
+            db_label=_db_label(db_path, root),
+            db_sha256=db_sha256,
+            plan=plan,
+            backup_name=backup.name if backup else None,
+        ),
+        args.output,
+    )
+    return EXIT_OK
+
+
 def _run_gold_sample(args: argparse.Namespace) -> int:
     db_path, _ = _resolve_database(args)
     with open_readonly(db_path) as conn:
@@ -184,6 +211,7 @@ _COMMANDS = {
     "coverage": _run_coverage,
     "attribution": _run_attribution,
     "identity": _run_identity,
+    "rescore": _run_rescore,
     "gold-sample": _run_gold_sample,
     "gold-evaluate": _run_gold_evaluate,
 }

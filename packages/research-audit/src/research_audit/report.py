@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from collections.abc import Sequence
+
+from academic_core.scoring import consistency_band
 
 from .attribution import AttributionFinding, AttributionVerdict
 from .coverage import (
@@ -17,6 +20,7 @@ from .coverage import (
 from .failure_reasons import FulltextOutcome, classify_failure
 from .gold import PrecisionReport, Proportion
 from .identity import STATUS_LABELS_PT, IdentityAssessment, IdentityStatus
+from .rescore import RescorePlan, ScoreChange
 
 _OUTCOME_MEANING = {
     FulltextOutcome.DOWNLOADED: "texto obtido",
@@ -234,4 +238,58 @@ def render_identity_report(
         for a in flagged
     ]
     lines.append(table(["Docente", "Situação", "Sinais contra", "Termos da formação", "Id provavelmente errado"], rows))
+    return "\n".join(lines) + "\n"
+
+
+_BAND_ORDER = ("high", "moderate", "low", "inconsistent")
+_MAX_LISTED_CHANGES = 40
+
+
+def _band_table(label: str, changes: Sequence[ScoreChange]) -> str:
+    before = Counter(consistency_band(c.before) for c in changes)
+    after = Counter(consistency_band(c.after) for c in changes)
+    return table([label, "Antes", "Depois"], [[band, before[band], after[band]] for band in _BAND_ORDER])
+
+
+def _band_crossings(changes: Sequence[ScoreChange]) -> list[ScoreChange]:
+    crossed = [c for c in changes if consistency_band(c.before) != consistency_band(c.after)]
+    return sorted(crossed, key=lambda c: c.after - c.before)
+
+
+def render_rescore_report(
+    *, generated_at: str, db_label: str, db_sha256: str, plan: RescorePlan, backup_name: str | None
+) -> str:
+    mode = f"**Aplicado.** Backup anterior: `{backup_name}`." if backup_name else "**Simulação (dry run):** o banco não foi alterado."
+    lines = [
+        "# Recálculo dos consistency scores",
+        "",
+        f"Gerado em {generated_at} · banco `{db_label}` · SHA-256 (antes da execução) `{db_sha256}`",
+        "",
+        mode,
+        "",
+        "O score de cada docente vem dos sinais independentes a favor e contra o identificador guardado "
+        "(`audit-research identity`); o de cada obra, de DOI, do número de fontes que a relataram, do vocabulário do "
+        "tópico e do docente mais bem sustentado entre os creditados. Fórmulas e pesos: `docs/consistency_score.md` §2.2 e §2.4. "
+        "**Os pesos são julgamentos documentados, ainda não calibrados com o gold set (D1).** Um score alto não prova "
+        "atribuição correta; um score negativo indica sinais contra e pede revisão, não exclusão automática.",
+        "",
+        f"Linhas alteradas: {sum(c.changed for c in plan.persons)} docentes e {sum(c.changed for c in plan.works)} obras.",
+        "",
+        "## Docentes por faixa",
+        "",
+        _band_table("Faixa", plan.persons),
+        "",
+        "## Obras por faixa",
+        "",
+        _band_table("Faixa", plan.works),
+        "",
+        "## Docentes que mudaram de faixa",
+        "",
+    ]
+    crossings = _band_crossings(plan.persons)
+    if not crossings:
+        lines.append("Nenhum.")
+    else:
+        rows = [[c.label, f"{c.before:.3f}", f"{c.after:.3f}", f"{consistency_band(c.before)} → {consistency_band(c.after)}"] for c in crossings[:_MAX_LISTED_CHANGES]]
+        lines.append(table(["Docente", "Antes", "Depois", "Faixa"], rows))
     return "\n".join(lines) + "\n"
