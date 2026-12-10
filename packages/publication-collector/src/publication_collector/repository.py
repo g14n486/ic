@@ -25,7 +25,7 @@ from academic_core.provenance import (
     normalize_openalex_work_ref,
     record_source_evidence,
 )
-from academic_core.scoring import compute_publication_consistency_score
+from academic_core.scoring import INSTITUTIONAL_HANDLE_HOSTS, compute_publication_consistency_score
 from academic_core.text import (
     clean_doi,
     clean_text,
@@ -459,9 +459,7 @@ class PublicationRepository:
         src_url_low = (cur["source_url"] or target.publication_url or "").lower()
         c_score = compute_publication_consistency_score(
             has_doi=bool(doi_val),
-            has_institutional_handle=any(
-                h in src_url_low for h in ("teses.usp.br", "repositorio.usp.br", "bdta.abcd.usp.br")
-            ),
+            has_institutional_handle=any(host in src_url_low for host in INSTITUTIONAL_HANDLE_HOSTS),
             authoritative_source=True,
             title_match_only=bool(cur["has_title_match_only"]),
             doi_resolved_by_title=bool(cur["has_doi_resolved_by_title"]),

@@ -3,7 +3,25 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from dataclasses import dataclass
 from typing import Any
+
+INSTITUTIONAL_HANDLE_HOSTS: tuple[str, ...] = ("teses.usp.br", "repositorio.usp.br", "bdta.abcd.usp.br")
+
+# Person identity score (see docs/consistency_score.md §2.4 for the rationale of each weight).
+_NAME_ONLY_BASE = 0.35  # same weight as `name_exact` above: a name alone is weak evidence of identity
+_ONE_ID_BASE = 0.55  # an identifier is a claim by one registry, not proof that it names this person
+_CORROBORATED_IDS_BASE = 0.65  # two independent registries agreeing is stronger, still not verified
+_SUPPORT_WEIGHT = 0.15  # each independent confirmation (career text, topics of the works)
+_MAX_COUNTED_SUPPORTS = 2  # confirmations are correlated (same author id), so they saturate
+_AGAINST_WEIGHT = 0.45  # two contradictions must push even a fully identified person below zero
+
+# Publication evidence added to the provenance formula.
+_CORROBORATION_BONUS = 0.10  # same work reported by two independent sources
+_OFF_TOPIC_PENALTY = 0.50  # topic vocabulary is clinical/laboratory: the work likely belongs to a homonym
+
+_BAND_CUTOFFS: tuple[tuple[float, str], ...] = ((0.7, "high"), (0.3, "moderate"), (0.0, "low"))
+_INCONSISTENT_BAND = "inconsistent"
 
 _IDENTITY_BASE_WEIGHTS: dict[str, float] = {
     "pinned": 0.80,
@@ -25,6 +43,48 @@ _LEGACY_CONFIDENCE_SCORES: dict[str, float] = {
 def clamp_score(value: float) -> float:
     """Clamp a numeric consistency score to [-1.0, 1.0] and round to 3 decimals."""
     return round(max(-1.0, min(1.0, float(value))), 3)
+
+
+def consistency_band(score: float) -> str:
+    """Name the interpretation band of a consistency score (cutoffs documented in docs/consistency_score.md §1)."""
+    for lower_bound, name in _BAND_CUTOFFS:
+        if score >= lower_bound:
+            return name
+    return _INCONSISTENT_BAND
+
+
+@dataclass(frozen=True)
+class IdentityEvidence:
+    """Independent facts about whether a person's identifiers name that person."""
+
+    strong_id_count: int  # ORCID, OpenAlex and Lattes ids present
+    supporting_signals: int  # independent confirmations (economics career text, clean works)
+    against_signals: int  # independent contradictions (non-economics career, off-topic profile or works)
+
+    def __post_init__(self) -> None:
+        for field_name in ("strong_id_count", "supporting_signals", "against_signals"):
+            if getattr(self, field_name) < 0:
+                raise ValueError(f"{field_name} must not be negative, got {getattr(self, field_name)}")
+
+
+def _identifier_base(strong_id_count: int) -> float:
+    if strong_id_count >= 2:
+        return _CORROBORATED_IDS_BASE
+    return _ONE_ID_BASE if strong_id_count == 1 else _NAME_ONLY_BASE
+
+
+def compute_person_identity_score(evidence: IdentityEvidence) -> float:
+    """Score in [-1.0, 1.0] for how well the stored identity of a person is supported.
+
+    Formula:
+        score = clamp(B_ids + W_support * min(supports, 2) - W_against * against, -1.0, 1.0)
+
+    Unlike `compute_faculty_consistency_score`, which scores one name match during collection, this
+    scores the identity as stored, using the audit signals (docs/qualidade/taxonomia_de_erros.md, E6).
+    """
+    supports = min(evidence.supporting_signals, _MAX_COUNTED_SUPPORTS)
+    score = _identifier_base(evidence.strong_id_count) + _SUPPORT_WEIGHT * supports - _AGAINST_WEIGHT * evidence.against_signals
+    return clamp_score(score)
 
 
 def clamp_unit_score(value: float) -> float:
@@ -100,11 +160,14 @@ def compute_publication_consistency_score(
     title_match_only: bool = False,
     doi_resolved_by_title: bool = False,
     missing_date: bool = False,
+    corroborating_sources: int = 1,
+    off_topic: bool = False,
 ) -> float:
     """Compute a publication provenance `consistency_score` in [-1.0, 1.0].
 
     Formula:
-        score = clamp(B_ident + W_author + W_source - P_scraper - P_title_only - P_doi_title - P_date, -1.0, 1.0)
+        score = clamp(B_ident + W_author + W_source + W_corroboration
+                      - P_scraper - P_title_only - P_doi_title - P_date - P_off_topic, -1.0, 1.0)
     """
     score = 0.50 if (has_doi or has_institutional_handle) else 0.10
 
@@ -125,6 +188,10 @@ def compute_publication_consistency_score(
         score -= 0.05
     if missing_date:
         score -= 0.10
+    if corroborating_sources >= 2:
+        score += _CORROBORATION_BONUS
+    if off_topic:
+        score -= _OFF_TOPIC_PENALTY
 
     return clamp_score(score)
 
