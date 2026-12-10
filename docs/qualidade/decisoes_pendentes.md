@@ -8,7 +8,7 @@ Itens que **dependem do pesquisador**: metas científicas, ações com efeito ex
 | D2 | Resolver o HTTP 401 do OpenAlex e recoletar | Recall, vieses V2/V3 | Crítica |
 | D3 | Revisão manual dos docentes sinalizados e overrides | Correção de E2 | Alta |
 | D4 | Status `retry_pending` e retry com backoff | Correção de E4 | Alta |
-| D5 | Significado do `consistency_score` persistido | E6; filtros por score | Média |
+| D5 | Significado do `consistency_score` persistido | E6; filtros por score | **Decidida em parte** (2026-12-09) |
 | D6 | Incluir ex-docentes no painel | Viés V1 | Alta (para análise histórica) |
 | D7 | Persistir a afiliação declarada na obra | E7; detecção de homônimos | Alta |
 | D8 | Enriquecer tópicos por DOI | E8; cobertura da triagem | Média |
@@ -49,6 +49,7 @@ Itens que **dependem do pesquisador**: metas científicas, ações com efeito ex
 - **Hoje** mede, na prática, "tem identificador forte" (bimodal) e não é afetado por sinalizações de auditoria (E6).
 - **Opções.** (a) Persistir também o ajuste da auditoria; (b) separar duas colunas: *completude* e *risco de atribuição* (a triagem); (c) deixar o score como está e documentar que **não** mede correção.
 - **Recomendação.** (b), porque mistura de sinais num número único esconde exatamente o que interessa ao pesquisador. Depende de D1 para calibrar com a precisão medida.
+- **Decisão de 2026-12-09 (pedido do pesquisador: "deixe os consistency_scores mais bem embasados").** Implementada a opção **(a)**, **não** a (b) recomendada: o score segue numa coluna e agora incorpora os sinais da auditoria (`audit-research rescore`). Motivo: (b) exige alterar o schema e a migração. **Aberto:** separar as colunas (b) e calibrar os pesos com o gold set; ver [consistency_score.md](../consistency_score.md) §2.4.
 
 ## D6 — Incluir ex-docentes
 

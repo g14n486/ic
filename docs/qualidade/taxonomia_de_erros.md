@@ -19,7 +19,7 @@ Para a lógica dos vieses (erros sistemáticos de seleção e medição), veja [
 | [E3](#e3) | Confiança de casamento por nome é constante | Silencioso, medida | Alta | detectável |
 | [E4](#e4) | Falha transitória lida como "texto indisponível" | Silencioso, interpretação | Alta | detectável; status de schema pendente |
 | [E5](#e5) | Fontes inteiras fora do ar sem alarme | Silencioso, coleta | Alta | detectável (portões) |
-| [E6](#e6) | Sinalização de auditoria não chega ao score persistido | Silencioso, medida | Média | pendente |
+| [E6](#e6) | Sinalização de auditoria não chega ao score persistido | Silencioso, medida | Média | corrigido (`audit-research rescore`); pesos não calibrados |
 | [E7](#e7) | Afiliação da autoria extraída e descartada | Perda de dados | Alta | pendente |
 | [E8](#e8) | Obras via ORCID sem tópico: a triagem fica cega | Perda de dados | Alta | detectável; enriquecimento pendente |
 | [E9](#e9) | Documentação de estado desatualizada | Documentação | Média | corrigido |
@@ -124,7 +124,9 @@ Mais 7 docentes têm só o tópico do autor fora da área (`person_topic_flag_on
 
 **Efeito.** Qualquer consulta que use o score persistido para filtrar ou ponderar ignora a sinalização.
 
-**Estado.** Pendente (decisão D5: o que o score persistido deve significar).
+**Estado.** Corrigido em 2026-12-09 pela opção (a) de D5: `audit-research rescore --apply` recalcula `persons.consistency_score` e `works.consistency_score` a partir dos sinais de identidade ([fórmulas](../consistency_score.md) §2.4; [relatório](../../reports/qualidade/rescore_2026-12-09.md)). Os 4 docentes `likely_wrong_identity` passaram a ter score negativo (de −0,10 a −0,70) e as 110 obras de score negativo são as deles. **Pendente:** calibrar os pesos com o gold set (D1) e decidir se o score deve virar duas colunas (D5-b).
+
+**Defeito achado ao corrigir (C11).** O coletor elevava `persons.consistency_score` a 0,95 sempre que um docente tinha identificador, o que desfaria o recálculo a cada coleta. Esse reforço foi removido.
 
 ---
 

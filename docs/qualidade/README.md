@@ -8,6 +8,7 @@ Esta pasta documenta **o quanto se pode confiar nos dados** do projeto e **em qu
 |---|---|
 | [taxonomia_de_erros.md](taxonomia_de_erros.md) | Catálogo de erros (E1…E13): evidência, detecção, efeito, estado |
 | [vieses.md](vieses.md) | Catálogo de vieses (V1…V11) com **regra de relato** para cada um |
+| [avaliacao_do_banco_2026-12-09.md](avaliacao_do_banco_2026-12-09.md) | Avaliação do banco: pontos fortes, problemas e o que foi (ou não) corrigido |
 | [baseline_2026-12-09.md](baseline_2026-12-09.md) | Números medidos antes de qualquer correção, com SHA-256 do banco |
 | [identidade.md](identidade.md) | Auditoria de homônimos: sinais a favor/contra por docente e planilha de revisão |
 | [protocolo_validacao.md](protocolo_validacao.md) | Como medir precisão e recall com um gold set anotado |
@@ -40,6 +41,7 @@ uv run audit-research attribution --output reports/qualidade/atribuicao_AAAA-MM-
 uv run audit-research identity --output reports/qualidade/identidade_AAAA-MM-DD.md --review-sheet data/gold/revisao_identidade.csv
 
 # Gold set: sorteio reproduzível (semente obrigatória) e avaliação
+uv run audit-research rescore --output reports/qualidade/rescore_AAAA-MM-DD.md   # simulação; --apply faz backup e grava
 uv run audit-research gold-sample --size 200 --seed 20261209 --output data/gold/amostra.csv
 uv run audit-research gold-evaluate data/gold/amostra_anotada.csv
 ```

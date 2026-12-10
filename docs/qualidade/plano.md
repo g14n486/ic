@@ -28,7 +28,7 @@ Estado em 2026-12-09. Legenda: ✅ feito · 🟡 parcial · ⏳ depende de decis
 | Revisão manual dos 11 sinalizados | ⏳ D3 |
 | Overrides com motivo e fonte | ⏳ D3 (o arquivo atual não guarda justificativa) |
 | Reprocessar e remover obras de identificador incorreto | ⏳ após D3 |
-| Score que reflita correção | ⏳ D5 |
+| Score que reflita correção | 🟡 `audit-research rescore` aplicado; pesos sem calibração (D1), colunas separadas em aberto (D5-b) |
 | Sinal de afiliação por autoria | ⏳ D7 (E7) |
 
 **Critério de pronto:** nenhum docente sinalizado sem decisão registrada; precisão medida ≥ meta (D1).

@@ -2,10 +2,10 @@
 
 All numeric quality and control metrics are implemented deterministically in [scoring.py](../packages/academic-core/src/academic_core/scoring.py) and aggregated by [audit.py](../packages/academic-core/src/academic_core/audit.py):
 
-- **Consistency Scores (`consistency_score` in `[-1.0, 1.0]`, stored in SQLite `STRICT` as exact integer basis points `_bps` in `[-10000, 10000]` via `Decimal`):** measure **entity/provenance reliability**. Stored on `works.consistency_score_bps`, `external_ids.match_confidence_bps`, `work_authorships.match_confidence_bps`, and `thesis_advisors.match_confidence_bps`. Continuous impact metrics use exact integers scaled by `10^3` (`_milli`: `fwci_milli`, `sjr_score_milli`, `two_year_mean_citedness_milli`).
-- **Completeness Scores (`completeness_score` in `[0.0, 1.0]`):** measure **data richness / coverage** of a record across institutional, identifier, abstract, topical, full-text, and impact dimensions (computed deterministically on projection/projection views).
+- **Consistency Scores (`consistency_score` in `[-1.0, 1.0]`, `REAL` in the 13-table `STRICT` schema):** measure **how well the stored attribution is supported by evidence**: for `persons`, whether the stored identifiers really name that person (§2.4); for `works`, provenance of the record plus the trust in whoever it is credited to (§2.2). They are **not** a probability of correctness and have **not yet been calibrated** against an annotated gold set (decision D1). Stored on `persons.consistency_score`, `works.consistency_score` and `work_contributions.match_confidence`.
+- **Completeness Scores (`completeness_score` in `[0.0, 1.0]`):** measure **data richness / coverage** of a record. They are computed on projection and not stored.
 
-> **Zero float storage & score isolation:** No SQLite table stores `REAL`/`FLOAT` columns (`float_to_bps`/`bps_to_float` and `float_to_milli`/`milli_to_float` guarantee exact binary-free persistence). Stage 2 (`collect-publications`) and Stage 3 (`process-texts`) update `works.consistency_score_bps` and never overwrite `thesis_advisors.match_confidence_bps`.
+> **Where each score is computed.** Collection assigns a first score (`faculty_store`, `work_store`, `repository`). Collection never *raises* a stored score. `audit-research rescore` (dry run by default; `--apply` backs the database up first) recomputes persons and works from the audit evidence, which is how the audit flags (taxonomy E6) reach the persisted value. **Run it after every collection.** Details in [qualidade/registro_de_correcoes.md](qualidade/registro_de_correcoes.md) (C10–C12).
 
 ---
 
@@ -56,7 +56,7 @@ $$\text{score} = \text{clamp}\big(B_{\text{id}} + W_{\text{inst}} + W_{\text{dom
 
 ### 2.2 Publication Formula (`compute_publication_consistency_score`)
 
-$$\text{score} = \text{clamp}\big(B_{\text{ident}} + W_{\text{author}} + W_{\text{source}} - P_{\text{scraper}} - P_{\text{title\_only}} - P_{\text{doi\_title}} - P_{\text{date}}, -1.0, 1.0\big)$$
+$$\text{score} = \text{clamp}\big(B_{\text{ident}} + W_{\text{author}} + W_{\text{source}} + W_{\text{corroboration}} - P_{\text{scraper}} - P_{\text{title\_only}} - P_{\text{doi\_title}} - P_{\text{date}} - P_{\text{off\_topic}}, -1.0, 1.0\big)$$
 
 | Component | Condition | Weight |
 | --- | --- | ---: |
@@ -70,6 +70,10 @@ $$\text{score} = \text{clamp}\big(B_{\text{ident}} + W_{\text{author}} + W_{\tex
 | **Title-only match penalty ($P_{\text{title\_only}}$)** | Matched only by title similarity in `_TITLE_MATCH_SOURCES` (`usp_bdpi`, `capes`, `repec`, `semantic_scholar`, `doab`, `google_books`, `open_library`) without a DOI | `-0.15` |
 | **DOI resolved by title penalty ($P_{\text{doi\_title}}$)** | Missing DOI later backfilled via `crossref_title` bibliographic title/author/year lookup | `-0.05` |
 | **Missing date penalty ($P_{\text{date}}$)** | `publication_date` is missing/empty | `-0.10` |
+| **Corroboration ($W_{\text{corroboration}}$)** | The work is reported by **two or more** distinct `source_records.source_system` | `+0.10` |
+| **Off-topic penalty ($P_{\text{off\_topic}}$)** | Topic text carries clinical/laboratory/engineering vocabulary (`research_audit.lexicon`), the typical sign of a homonym's work | `-0.50` |
+
+In `rescore`, the "author signal" uses the **best-supported faculty member credited with the work** (`max` of the person scores in §2.4; neutral when no faculty member is credited). Corroboration only separates records that are not already capped at `1.00`: a DOI-backed work from a trusted author is `1.00` with or without it.
 
 **Worked Examples (Publications):**
 - **DOI + high-consistency author + API source:** `0.50 + 0.30 + 0.20 = 1.00`
@@ -93,6 +97,32 @@ $$\text{score} = \text{clamp}\big(B_{\text{mentor}} + W_{\text{unit}} + W_{\text
 | **Degree level ($W_{\text{degree}}$)** | Known (`graduacao_tcc`, `mestrado`, `doutorado`, `livre_docencia`) | `+0.15` |
 | **Defense year ($W_{\text{year}}$)** | Known defense/base year | `+0.15` |
 | **Mentor flag ($P_{\text{mentor\_flag}}$)** | Linked mentor's `faculty.consistency_score < 0.0` | `-0.30` |
+
+---
+
+### 2.4 Person identity score (`compute_person_identity_score`)
+
+$$\text{score} = \text{clamp}\big(B_{\text{ids}} + 0.15\cdot\min(S, 2) - 0.45\cdot A, -1.0, 1.0\big)$$
+
+$S$ = independent **supporting** signals and $A$ = independent **signals against**, both from `audit-research identity` (economics career text in ORCID; works free of off-topic vocabulary / non-economics career, author-topic and works off-topic).
+
+| Component | Condition | Value | Why this value |
+| --- | --- | ---: | --- |
+| **$B_{\text{ids}}$** | no ORCID, OpenAlex or Lattes id | `0.35` | Same weight as an exact name match (§2.1): a name alone is weak evidence |
+| | one identifier | `0.55` | An id is one registry's claim, not proof that it names this person |
+| | two or more identifiers | `0.65` | Agreement between registries is stronger, still unverified |
+| **Support** | each confirmation, at most 2 counted | `+0.15` | Confirmations are correlated (they derive from the same author id), so they saturate |
+| **Against** | each contradiction | `-0.45` | Two contradictions must push even a fully identified person below `0` (band *inconsistent*) |
+
+**Examples:** ORCID + OpenAlex + economics career + clean works = `0.95`; ORCID + OpenAlex with no signal either way = `0.65`; ORCID + OpenAlex with one signal against = `0.20`; the three signals against of a likely homonym = `-0.70`; no identifier and no signal = `0.35`.
+
+**Reading the result.** A person needs *confirmation* to reach the high band (`>= 0.70`): identifiers alone give at most `0.65`. In the 2026-12-09 database, 83 of 133 faculty are in the moderate band because the audit had **insufficient evidence** for them (85 faculty), not because anything points against them ([relatório](../reports/qualidade/rescore_2026-12-09.md)).
+
+**Limits (read before filtering by this score).**
+- The weights are **documented judgments**, not fitted values. Calibration needs the annotated gold set (D1/D10); until then use the score to *order* review, never as a probability.
+- Signals against come from a screening instrument whose precision is unmeasured (E13), and two of its three signals share the OpenAlex author id.
+- `faculty_overrides.toml` pins are not yet an input (a pin is human confirmation and should count as support; D3).
+- `work_contributions.match_confidence` is still constant per method (E3); it is not recomputed.
 
 ---
 
@@ -178,45 +208,22 @@ When migrating databases containing the old categorical `match_confidence` colum
 ## 6. Example Control & Analysis Queries
 
 ```sql
--- 1. Pipeline completeness & quality overview (normalized STRICT schema)
-SELECT
-    COUNT(*) AS total_works,
-    ROUND(AVG(CAST(w.consistency_score_bps AS REAL) / 10000.0), 3) AS avg_consistency,
-    SUM(CASE WHEN w.abstract IS NOT NULL AND TRIM(w.abstract) != '' THEN 1 ELSE 0 END) AS with_abstract,
-    SUM(CASE WHEN EXISTS (SELECT 1 FROM work_keywords k WHERE k.work_id = w.work_id) THEN 1 ELSE 0 END) AS with_keywords,
-    SUM(CASE WHEN EXISTS (SELECT 1 FROM work_jel_codes j WHERE j.work_id = w.work_id) THEN 1 ELSE 0 END) AS with_jel,
-    SUM(CASE WHEN EXISTS (SELECT 1 FROM work_files wf WHERE wf.work_id = w.work_id AND wf.text_extracted_at IS NOT NULL) THEN 1 ELSE 0 END) AS stage3_extracted
-FROM works w;
+-- 1. Distribution by band (current schema)
+SELECT CASE WHEN consistency_score >= 0.7 THEN 'high'
+            WHEN consistency_score >= 0.3 THEN 'moderate'
+            WHEN consistency_score >= 0.0 THEN 'low'
+            ELSE 'inconsistent' END AS band,
+       COUNT(*) AS works
+FROM works GROUP BY band;
 
--- 2. Faculty baseline corpus (excluding student representatives on Conselho)
-SELECT w.work_id, dn.display_name AS title, w.publication_date,
-       CAST(w.consistency_score_bps AS REAL) / 10000.0 AS consistency_score, w.abstract
+-- 2. Faculty baseline corpus: works of faculty whose identity is supported
+SELECT w.work_id, w.title, w.publication_year, w.consistency_score
 FROM works w
-JOIN v_entity_display_names dn ON dn.entity_id = w.work_id
-WHERE w.is_faculty_attributed = 1
-  AND w.consistency_score_bps >= 5000
-  AND NOT EXISTS (
-      SELECT 1 FROM work_authorships wa
-      JOIN affiliations sr ON sr.person_id = wa.person_id
-      WHERE wa.work_id = w.work_id AND sr.affiliation_role_code = 'student_representative'
-  );
+WHERE w.is_faculty_work = 1 AND w.consistency_score >= 0.5;
 
--- 3. Mentored student corpus in Economia, excluding co-authored mentor papers
-SELECT
-    v.subsequent_work_id AS work_id,
-    t.degree_level_code,
-    v.advisor_person_id,
-    o.organization_code,
-    w.publication_date,
-    v.is_advisor_coauthor,
-    CAST(w.consistency_score_bps AS REAL) / 10000.0 AS publication_score,
-    dn.display_name AS title
-FROM v_student_subsequent_works v
-JOIN theses t ON t.work_id = v.thesis_work_id
-JOIN organizations o ON o.organization_id = t.program_organization_id
-JOIN works w ON w.work_id = v.subsequent_work_id
-JOIN v_entity_display_names dn ON dn.entity_id = w.work_id
-WHERE w.consistency_score_bps >= 5000
-  AND o.organization_code = 'usp.fea.eae'
-  AND v.is_advisor_coauthor = 0;
+-- 3. Faculty to review first (lowest identity score)
+SELECT person_id, full_name, consistency_score
+FROM persons WHERE is_fea_faculty = 1 ORDER BY consistency_score LIMIT 20;
 ```
+
+> The queries of earlier versions of this document used the 53-table schema (`*_bps`, `external_ids`, `work_authorships`), which no longer exists; see [schema_migration.md](schema_migration.md).
