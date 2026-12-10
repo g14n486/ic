@@ -73,3 +73,5 @@ Itens que **dependem do pesquisador**: metas científicas, ações com efeito ex
 ## D10 — Quem anota e quanto tempo
 
 - Mínimo: um pesquisador anotando 200 linhas, com 20% dupla anotação por segundo anotador. Estimativa de esforço: cerca de 3–5 minutos por linha com consulta à fonte primária (≈ 10–17 horas no total). **É uma estimativa, não uma medida.**
+
+> **Apoio à D3:** `audit-research identity --review-sheet` gera a planilha dos 11 casos com colunas de decisão em branco; veja [identidade.md](identidade.md).

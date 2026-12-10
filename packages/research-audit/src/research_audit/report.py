@@ -16,6 +16,7 @@ from .coverage import (
 )
 from .failure_reasons import FulltextOutcome, classify_failure
 from .gold import PrecisionReport, Proportion
+from .identity import STATUS_LABELS_PT, IdentityAssessment, IdentityStatus
 
 _OUTCOME_MEANING = {
     FulltextOutcome.DOWNLOADED: "texto obtido",
@@ -191,3 +192,46 @@ def render_precision_report(report: PrecisionReport) -> str:
         table(["Estrato", "Precisão"], [[name, _proportion_cell(p)] for name, p in report.by_stratum.items()]),
     ]
     return "\n".join(parts) + "\n"
+
+
+def render_identity_report(
+    *,
+    generated_at: str,
+    db_label: str,
+    db_sha256: str,
+    assessments: Sequence[IdentityAssessment],
+) -> str:
+    counts = {status: sum(1 for a in assessments if a.status is status) for status in IdentityStatus}
+    lines = [
+        "# Auditoria de identidade (ORCID / OpenAlex)",
+        "",
+        f"Gerado em {generated_at} · banco `{db_label}` · SHA-256 `{db_sha256}`",
+        "",
+        "**Instrumento de triagem, não veredito.** Reúne sinais a favor e contra a identidade de cada docente. "
+        "Cada caso sinalizado exige decisão humana registrada (planilha de revisão). A precisão deste instrumento "
+        "ainda não foi medida. Os sinais `author_topic_off` e `works_off_topic` vêm do mesmo identificador OpenAlex "
+        "e são correlacionados; só `career_non_economics` (texto do ORCID) é fonte independente.",
+        "",
+        "## Resumo",
+        "",
+        table(["Situação", "Docentes"], [[STATUS_LABELS_PT[s], counts[s]] for s in IdentityStatus]),
+        "",
+        "## Casos que exigem decisão",
+        "",
+    ]
+    flagged = [a for a in assessments if a.needs_decision]
+    if not flagged:
+        lines.append("Nenhum caso sinalizado.")
+        return "\n".join(lines) + "\n"
+    rows = [
+        [
+            a.full_name,
+            STATUS_LABELS_PT[a.status],
+            ", ".join(a.against),
+            ", ".join(a.career_terms_against) or "-",
+            a.likely_wrong_source or "-",
+        ]
+        for a in flagged
+    ]
+    lines.append(table(["Docente", "Situação", "Sinais contra", "Termos da formação", "Id provavelmente errado"], rows))
+    return "\n".join(lines) + "\n"

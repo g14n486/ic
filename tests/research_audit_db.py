@@ -28,13 +28,17 @@ class AuditDatabase:
         declared_works: int | None = None,
         primary_topic: str | None = "Economics and Finance",
         open_affiliation: bool = True,
+        primary_field: str | None = None,
+        educations: str | None = None,
+        lattes_id: str | None = None,
     ) -> int:
         normalized = name.lower()
         self.conn.execute(
             "INSERT INTO persons (person_id, full_name, normalized_name, orcid, openalex_id, works_count,"
-            " primary_topic, discovery_source, created_at, updated_at)"
-            " VALUES (?, ?, ?, ?, ?, ?, ?, 'fea_portal', ?, ?)",
-            (person_id, name, normalized, orcid, openalex_id, declared_works, primary_topic, TIMESTAMP, TIMESTAMP),
+            " primary_topic, primary_field, educations_summary, lattes_id, discovery_source, created_at, updated_at)"
+            " VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'fea_portal', ?, ?)",
+            (person_id, name, normalized, orcid, openalex_id, declared_works, primary_topic, primary_field,
+             educations, lattes_id, TIMESTAMP, TIMESTAMP),
         )
         self.conn.execute(
             "INSERT INTO person_affiliations (person_id, organization_name, role_code, end_date, source_system)"
@@ -42,6 +46,13 @@ class AuditDatabase:
             (person_id, None if open_affiliation else "2020-01-01"),
         )
         return person_id
+
+    def add_orcid_employment(self, person_id: int, organization: str) -> None:
+        self.conn.execute(
+            "INSERT INTO person_affiliations (person_id, organization_name, role_code, source_system)"
+            " VALUES (?, ?, 'employment', 'orcid')",
+            (person_id, organization),
+        )
 
     def add_work(
         self,

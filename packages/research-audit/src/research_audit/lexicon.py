@@ -15,6 +15,8 @@ none of these stems (false negatives) and may flag a legitimate cross-disciplina
 from __future__ import annotations
 
 import re
+import unicodedata
+from dataclasses import dataclass
 
 # Stems matched at a word start, so "surg" matches "surgical" but not "insurgent".
 NON_ECONOMICS_STEMS: dict[str, tuple[str, ...]] = {
@@ -63,3 +65,56 @@ def find_non_economics_terms(*texts: str | None) -> tuple[str, ...]:
 
 def has_topic_text(*texts: str | None) -> bool:
     return any(text and text.strip() for text in texts)
+
+
+# --- Career text (education/employment records) -------------------------------------------------
+#
+# Career text comes from ORCID records and is mostly Portuguese or Spanish ("Doutorado em
+# Dentística", "Licenciado en Biologia"), unlike OpenAlex topic names. It therefore has its own
+# accent-folded, multilingual lexicon, kept apart from the work-topic lexicon above so that
+# changing it never shifts the work-level screening baseline.
+#
+# The vocabulary is limited to the domains where homonyms were actually observed (health, life
+# sciences, chemistry, food/agronomy). Physics and engineering are deliberately left out: many
+# economists have those backgrounds, and flagging them would mostly produce false alarms.
+
+CAREER_NON_ECONOMICS_STEMS: tuple[str, ...] = (
+    "odontolog", "dentist", "dental", "medicin", "medical", "enfermag", "nursing", "veterin",
+    "farmac", "pharmac", "fisioterap", "fonoaudiolog", "nutricao", "psicolog", "psycholog",
+    "biolog", "bioquim", "biochem", "genetic", "quimic", "chemistry", "agronom", "zootecn",
+    "ciencia dos alimentos", "food science", "tecnologia de alimentos",
+)
+CAREER_ECONOMICS_STEMS: tuple[str, ...] = (
+    "econom", "administra", "contabil", "accounting", "atuari", "actuar", "financ", "business",
+    "public policy", "politica publica",
+)
+CAREER_ECONOMICS_TOKENS: tuple[str, ...] = ("fea", "fipe")
+
+
+def _fold(text: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", text)
+    return "".join(ch for ch in decomposed if not unicodedata.combining(ch)).lower()
+
+
+_CAREER_NON_ECONOMICS = _compile(CAREER_NON_ECONOMICS_STEMS)
+_CAREER_ECONOMICS_STEM = _compile(CAREER_ECONOMICS_STEMS)
+_CAREER_ECONOMICS_TOKEN = re.compile(r"\b(" + "|".join(CAREER_ECONOMICS_TOKENS) + r")\b")
+
+
+@dataclass(frozen=True)
+class CareerReading:
+    non_economics_terms: tuple[str, ...]
+    economics_terms: tuple[str, ...]
+
+    @property
+    def has_text(self) -> bool:
+        return bool(self.non_economics_terms or self.economics_terms)
+
+
+def read_career_text(*texts: str | None) -> CareerReading:
+    """Find economics and non-economics vocabulary in education/employment text (accent-insensitive)."""
+    folded = _fold(" ".join(text for text in texts if text))
+    non_economics = {m.group(1) for m in _CAREER_NON_ECONOMICS.finditer(folded)}
+    economics = {m.group(1) for m in _CAREER_ECONOMICS_STEM.finditer(folded)}
+    economics |= {m.group(1) for m in _CAREER_ECONOMICS_TOKEN.finditer(folded)}
+    return CareerReading(tuple(sorted(non_economics)), tuple(sorted(economics)))

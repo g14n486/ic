@@ -23,6 +23,7 @@ Estado em 2026-12-09. Legenda: ✅ feito · 🟡 parcial · ⏳ depende de decis
 | Entrega | Estado |
 |---|---|
 | Triagem de atribuição por obra e por docente | ✅ `audit-research attribution`, com os termos que casaram |
+| Auditoria de identidade com sinais a favor/contra e planilha de revisão | ✅ [identidade.md](identidade.md) |
 | Instrumento validado | ⏳ precisão da triagem não medida (E13, depende do gold set) |
 | Revisão manual dos 11 sinalizados | ⏳ D3 |
 | Overrides com motivo e fonte | ⏳ D3 (o arquivo atual não guarda justificativa) |

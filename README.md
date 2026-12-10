@@ -63,6 +63,7 @@ uv run process-texts --workers 4 --qualis-csv path/to/qualis.csv --sjr-csv path/
 # Audit data quality (read-only; see docs/qualidade/): coverage, bias indicators, homonym screening, gold set
 uv run audit-research coverage --output reports/qualidade/cobertura.md --min-openalex-recall 0.8
 uv run audit-research attribution --output reports/qualidade/atribuicao.md
+uv run audit-research identity --output reports/qualidade/identidade.md --review-sheet data/gold/revisao_identidade.csv
 uv run audit-research gold-sample --size 200 --seed 20261209 --output data/gold/amostra.csv
 
 # Run tests and linters

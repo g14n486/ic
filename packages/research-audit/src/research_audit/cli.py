@@ -11,10 +11,15 @@ from pathlib import Path
 
 from academic_core.config import load_base_config
 
-from . import attribution, coverage, gold
+from . import attribution, coverage, gold, identity
 from .database import file_sha256, open_readonly
 from .gates import GateThresholds, evaluate_gates
-from .report import render_attribution_report, render_coverage_report, render_precision_report
+from .report import (
+    render_attribution_report,
+    render_coverage_report,
+    render_identity_report,
+    render_precision_report,
+)
 
 EXIT_OK = 0
 EXIT_ERROR = 1
@@ -43,6 +48,11 @@ def build_parser() -> argparse.ArgumentParser:
     att.add_argument("--output", default=None, help="Write the Markdown report here (default: stdout).")
     att.add_argument("--contamination-threshold", type=float, default=attribution.DEFAULT_CONTAMINATION_THRESHOLD)
     att.add_argument("--identity-threshold", type=float, default=attribution.DEFAULT_IDENTITY_THRESHOLD)
+
+    ident = commands.add_parser("identity", help="Evidence for/against each faculty's ORCID/OpenAlex identity.")
+    _add_db_arguments(ident)
+    ident.add_argument("--output", default=None, help="Write the Markdown report here (default: stdout).")
+    ident.add_argument("--review-sheet", default=None, help="Write a CSV with blank decision columns for the flagged cases.")
 
     sample = commands.add_parser("gold-sample", help="Draw a reproducible sample of attributions to annotate by hand.")
     _add_db_arguments(sample)
@@ -133,6 +143,23 @@ def _run_attribution(args: argparse.Namespace) -> int:
     return EXIT_OK
 
 
+def _run_identity(args: argparse.Namespace) -> int:
+    db_path, root = _resolve_database(args)
+    with open_readonly(db_path) as conn:
+        assessments = identity.audit_identities(conn)
+    markdown = render_identity_report(
+        generated_at=_now_utc(),
+        db_label=_db_label(db_path, root),
+        db_sha256=file_sha256(db_path),
+        assessments=assessments,
+    )
+    _emit(markdown, args.output)
+    if args.review_sheet:
+        written = identity.export_review_sheet(assessments, Path(args.review_sheet))
+        print(f"Review sheet: {written} cases -> {args.review_sheet}", file=sys.stderr)
+    return EXIT_OK
+
+
 def _run_gold_sample(args: argparse.Namespace) -> int:
     db_path, _ = _resolve_database(args)
     with open_readonly(db_path) as conn:
@@ -156,6 +183,7 @@ def _run_gold_evaluate(args: argparse.Namespace) -> int:
 _COMMANDS = {
     "coverage": _run_coverage,
     "attribution": _run_attribution,
+    "identity": _run_identity,
     "gold-sample": _run_gold_sample,
     "gold-evaluate": _run_gold_evaluate,
 }

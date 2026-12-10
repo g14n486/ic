@@ -83,7 +83,7 @@ def classify_attribution(
     return AttributionVerdict.CLEAN
 
 
-def _person_topic_is_off(row: sqlite3.Row) -> bool:
+def person_topic_is_off(row: sqlite3.Row) -> bool:
     relevant = has_relevant_academic_domain(
         row["primary_topic"],
         field=row["primary_field"],
@@ -118,7 +118,7 @@ def audit_faculty_attribution(
         ).fetchall()
         judged = sum(1 for w in works if has_topic_text(w["primary_topic"], w["topics"]))
         off_topic = [w for w in works if find_non_economics_terms(w["primary_topic"], w["topics"])]
-        person_off = _person_topic_is_off(person)
+        person_off = person_topic_is_off(person)
         findings.append(
             AttributionFinding(
                 person_id=int(person["person_id"]),
