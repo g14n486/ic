@@ -1076,6 +1076,84 @@ class TestFacultyCollectors(unittest.TestCase):
         self.assertEqual(stats["publications_collected"], 2)
         self.assertEqual(self.repo.summary_counts()["works"], 2)
 
+    def _openalex_two_page_client(self, *, second_page_status: int) -> MagicMock:
+        """A client whose first works page succeeds (and promises more) and whose second page returns `second_page_status`."""
+
+        def fake_get(url: str, params: dict | None = None, **_: object) -> CachedResponse:
+            is_first_page = (params or {}).get("cursor", "*") == "*" and (params or {}).get("page", "1") == "1"
+            if not is_first_page:
+                return _resp(url, "{}", status=second_page_status)
+            return _resp(
+                url,
+                json.dumps(
+                    {
+                        "meta": {"count": 2, "next_cursor": "next"},
+                        "results": [
+                            {
+                                "id": "https://openalex.org/W1",
+                                "display_name": "Recent Paper",
+                                "publication_year": 2024,
+                                "type": "article",
+                                "authorships": [{"author": {"id": "https://openalex.org/A101", "display_name": "Ana Costa"}}],
+                            }
+                        ],
+                    }
+                ),
+            )
+
+        client = MagicMock()
+        client.get.side_effect = fake_get
+        return client
+
+    def _task_outcomes(self, task_type: str) -> list[tuple[str, str | None]]:
+        with open_sqlite(self.repo.db_path) as conn:
+            rows = conn.execute(
+                "SELECT status, reason_code FROM collection_tasks WHERE source_system = 'openalex' AND task_type = ?",
+                (task_type,),
+            ).fetchall()
+        return [(r["status"], r["reason_code"]) for r in rows]
+
+    def test_openalex_batched_works_failed_second_page_is_not_reported_as_collected(self) -> None:
+        self.repo.upsert_faculty(FacultyUpsert(full_name="Ana Costa", openalex_id="A101"))
+        self.repo.upsert_faculty(FacultyUpsert(full_name="Bruno Lima", openalex_id="A102"))
+        self.cfg.sources["openalex"]["per_page"] = 1
+        tracker = CollectionRunTracker(self.repo.db_path, "faculty")
+        tracker.start()
+
+        client = self._openalex_two_page_client(second_page_status=401)
+        OpenAlexFacultyCollector(self.cfg, client, self.repo, tracker=tracker).collect_publications()
+        tracker.finish()
+
+        self.assertEqual(self.repo.summary_counts()["works"], 1)  # page 1 is kept
+        self.assertEqual(
+            sorted(self._task_outcomes("openalex_works")),
+            [("not_collected", "http_error"), ("not_collected", "http_error")],
+        )
+
+    def test_openalex_single_author_works_failed_second_page_is_not_reported_as_collected(self) -> None:
+        self.repo.upsert_faculty(FacultyUpsert(full_name="Ana Costa", openalex_id="A101"))
+        self.cfg.sources["openalex"]["per_page"] = 1
+        tracker = CollectionRunTracker(self.repo.db_path, "faculty")
+        tracker.start()
+
+        client = self._openalex_two_page_client(second_page_status=500)
+        OpenAlexFacultyCollector(self.cfg, client, self.repo, tracker=tracker).collect_publications()
+        tracker.finish()
+
+        self.assertEqual(self._task_outcomes("openalex_works"), [("not_collected", "http_error")])
+
+    def test_openalex_batched_works_complete_pagination_is_reported_as_collected(self) -> None:
+        self.repo.upsert_faculty(FacultyUpsert(full_name="Ana Costa", openalex_id="A101"))
+        self.repo.upsert_faculty(FacultyUpsert(full_name="Bruno Lima", openalex_id="A102"))
+        tracker = CollectionRunTracker(self.repo.db_path, "faculty")
+        tracker.start()
+
+        client = self._openalex_two_page_client(second_page_status=200)  # per_page=200: one short page, no 2nd request
+        OpenAlexFacultyCollector(self.cfg, client, self.repo, tracker=tracker).collect_publications()
+        tracker.finish()
+
+        self.assertEqual(sorted(self._task_outcomes("openalex_works")), [("collected", None), ("collected", None)])
+
     def test_mentorship_collector_and_student_papers_flow(self) -> None:
         mentor_id = self.repo.upsert_faculty(
             FacultyUpsert(full_name="Ana Costa", departamento="Economia", consistency_score=0.95)

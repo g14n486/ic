@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+from collections.abc import Iterator
 from typing import Any
 
 from academic_core.collection_tracking import CollectionRunTracker
@@ -41,6 +42,20 @@ logger = logging.getLogger(__name__)
 
 _AUTHOR_ORCID_BATCH_SIZE = 50
 _AUTHOR_WORKS_BATCH_SIZE = 25
+
+
+class OpenAlexPageError(RuntimeError):
+    """A works page could not be read (non-200 or invalid body).
+
+    Pagination must stop loudly: treating this as "no more results" would record a
+    truncated author as fully collected.
+    """
+
+    def __init__(self, url: str, status_code: int | None, detail: str = "") -> None:
+        self.url = url
+        self.status_code = status_code
+        suffix = f": {detail}" if detail else ""
+        super().__init__(f"OpenAlex works page failed (HTTP {status_code}){suffix}")
 
 
 def _parse_json(text: str) -> dict[str, Any] | None:
@@ -142,11 +157,10 @@ class OpenAlexFacultyCollector:
             params.update(extra)
         return params
 
-    def _get_json(self, url: str, params: dict[str, str] | None = None) -> dict[str, Any] | None:
-        full_params = self._base_params(params)
+    def _fetch(self, url: str, params: dict[str, str] | None = None) -> Any:
         resp = self.client.get(
             url,
-            params=full_params,
+            params=self._base_params(params),
             service="openalex",
             raise_on_quota=True,
             raise_on_circuit_open=True,
@@ -158,7 +172,23 @@ class OpenAlexFacultyCollector:
                     "[OpenAlex] Rate limit reached (HTTP 429). Configure OPENALEX_API_KEY or [faculty.sources.openalex].api_key in config.toml."
                 )
             raise ApiRateLimitError("openalex", url)
+        return resp
+
+    def _get_json(self, url: str, params: dict[str, str] | None = None) -> dict[str, Any] | None:
+        resp = self._fetch(url, params)
         return _parse_json(resp.text) if resp and resp.status_code == 200 else None
+
+    def _get_works_page(self, url: str, params: dict[str, str]) -> dict[str, Any]:
+        """Fetch one works page, raising `OpenAlexPageError` instead of returning an empty page on failure."""
+        resp = self._fetch(url, params)
+        if resp is None:
+            raise OpenAlexPageError(url, None, "no response")
+        if resp.status_code != 200:
+            raise OpenAlexPageError(url, resp.status_code)
+        payload = _parse_json(resp.text)
+        if payload is None:
+            raise OpenAlexPageError(url, resp.status_code, "invalid JSON body")
+        return payload
 
     def _is_usp_affiliated(self, author: dict[str, Any]) -> bool:
         target_ror = self.cfg.search.instituicao_ror.lower()
@@ -416,8 +446,8 @@ class OpenAlexFacultyCollector:
                 "page": str(page),
                 "sort": "publication_year:desc",
             }
-            payload = self._get_json(works_url, params=params)
-            results = (payload or {}).get("results") or []
+            payload = self._get_works_page(works_url, params)
+            results = payload.get("results") or []
             if not results:
                 break
 
@@ -474,8 +504,83 @@ class OpenAlexFacultyCollector:
             page += 1
         return collected
 
+    def _iter_works_pages(self, works_url: str, filter_expr: str) -> Iterator[list[dict[str, Any]]]:
+        """Yield each page of works for `filter_expr`; raises `OpenAlexPageError` if a page cannot be read."""
+        cursor: str | None = "*"
+        while cursor:
+            payload = self._get_works_page(
+                works_url,
+                {
+                    "filter": filter_expr,
+                    "per-page": str(self.per_page),
+                    "cursor": cursor,
+                    "sort": "publication_year:desc",
+                },
+            )
+            results = payload.get("results") or []
+            if not results:
+                return
+            yield results
+            next_cursor = (payload.get("meta") or {}).get("next_cursor")
+            if not next_cursor or len(results) < self.per_page:
+                return
+            cursor = str(next_cursor)
+
+    def _store_faculty_works_page(self, results: list[dict[str, Any]], oa_to_fac: dict[str, dict[str, Any]]) -> int:
+        stubs: list[PublicationStub] = []
+        for work in results:
+            matched_fac = self._first_matching_faculty(work, oa_to_fac)
+            if matched_fac is None:
+                continue
+            stub = self._work_to_stub(
+                work,
+                faculty_id=int(matched_fac["id"]),
+                author_consistency_score=matched_fac.get("consistency_score"),
+                is_faculty_work=True,
+            )
+            if stub is not None:
+                stubs.append(stub)
+        if stubs:
+            self.repo.upsert_publications_batch(stubs)
+        return len(stubs)
+
+    @staticmethod
+    def _first_matching_faculty(work: dict[str, Any], oa_to_fac: dict[str, dict[str, Any]]) -> dict[str, Any] | None:
+        for authorship in work.get("authorships") or ():
+            author_id = normalize_external_id(
+                "openalex_author", ((authorship.get("author") or {}).get("id") if isinstance(authorship, dict) else None)
+            )
+            if author_id and author_id in oa_to_fac:
+                return oa_to_fac[author_id]
+        return None
+
+    def _record_works_page_failure(self, faculty_ids: list[int], error: OpenAlexPageError, *, works_kept: int) -> None:
+        """Log loudly and record `not_collected` so a truncated author is never reported as collected."""
+        logger.warning(
+            "[OpenAlex Publications] %s — %d author(s) left incomplete (%d works kept); they will be retried next run.",
+            error,
+            len(faculty_ids),
+            works_kept,
+        )
+        if not self.tracker:
+            return
+        detail = f"{error}; {works_kept} works stored before the failure"[:240]
+        for faculty_id in faculty_ids:
+            self.tracker.record_task(
+                source_system_code="openalex",
+                task_type_code="openalex_works",
+                status="not_collected",
+                entity_id=faculty_id,
+                reason_code="http_error",
+                detail=detail,
+            )
+
     def _collect_works_batched(self, authors_with_oa: list[dict[str, Any]]) -> tuple[int, set[int]]:
-        """Fetch works in batches of 25 OpenAlex author IDs via `|` filter, using cursor pagination."""
+        """Fetch works in batches of 25 OpenAlex author IDs via `|` filter, using cursor pagination.
+
+        Returns the works stored and the ids of faculty whose pagination completed. A batch whose
+        pagination fails is recorded as `not_collected` and excluded from the completed ids.
+        """
         total_works = 0
         completed_ids: set[int] = set()
         works_url = f"{self.base_url}/works"
@@ -489,59 +594,25 @@ class OpenAlexFacultyCollector:
             if not oa_to_fac:
                 continue
 
-            filter_expr = "authorships.author.id:" + "|".join(oa_to_fac.keys())
-            cursor = "*"
-            while cursor:
-                params = {
-                    "filter": filter_expr,
-                    "per-page": str(self.per_page),
-                    "cursor": cursor,
-                    "sort": "publication_year:desc",
-                }
-                payload = self._get_json(works_url, params=params)
-                results = (payload or {}).get("results") or []
-                if not results:
-                    break
+            chunk_ids = [int(fac["id"]) for fac in chunk]
+            works_in_chunk = 0
+            try:
+                for results in self._iter_works_pages(works_url, "authorships.author.id:" + "|".join(oa_to_fac)):
+                    works_in_chunk += self._store_faculty_works_page(results, oa_to_fac)
+            except OpenAlexPageError as exc:
+                total_works += works_in_chunk
+                self._record_works_page_failure(chunk_ids, exc, works_kept=works_in_chunk)
+                continue
 
-                stubs: list[PublicationStub] = []
-                for work in results:
-                    matched_fac: dict[str, Any] | None = None
-                    for auth_ship in work.get("authorships") or ():
-                        aid = normalize_external_id(
-                            "openalex_author", ((auth_ship.get("author") or {}).get("id") if isinstance(auth_ship, dict) else None)
-                        )
-                        if aid and aid in oa_to_fac:
-                            matched_fac = oa_to_fac[aid]
-                            break
-                    if matched_fac is None:
-                        continue
-                    stub = self._work_to_stub(
-                        work,
-                        faculty_id=int(matched_fac["id"]),
-                        author_consistency_score=matched_fac.get("consistency_score"),
-                        is_faculty_work=True,
-                    )
-                    if stub is not None:
-                        stubs.append(stub)
-
-                if stubs:
-                    self.repo.upsert_publications_batch(stubs)
-                    total_works += len(stubs)
-
-                next_cursor = ((payload or {}).get("meta") or {}).get("next_cursor")
-                if not next_cursor or len(results) < self.per_page:
-                    break
-                cursor = str(next_cursor)
-
-            for fac in chunk:
-                fid = int(fac["id"])
-                completed_ids.add(fid)
-                if self.tracker:
+            total_works += works_in_chunk
+            completed_ids.update(chunk_ids)
+            if self.tracker:
+                for faculty_id in chunk_ids:
                     self.tracker.record_task(
                         source_system_code="openalex",
                         task_type_code="openalex_works",
                         status="collected",
-                        entity_id=fid,
+                        entity_id=faculty_id,
                     )
         return total_works, completed_ids
 
@@ -787,12 +858,16 @@ class OpenAlexFacultyCollector:
                 for fac in authors_with_oa:
                     fid = int(fac["id"])
                     author_url = f"{self.base_url}/authors/{fac['openalex_id']}"
-                    total_works += self._collect_works(
-                        fid,
-                        author_url,
-                        author_consistency_score=fac.get("consistency_score"),
-                        is_faculty_work=True,
-                    )
+                    try:
+                        total_works += self._collect_works(
+                            fid,
+                            author_url,
+                            author_consistency_score=fac.get("consistency_score"),
+                            is_faculty_work=True,
+                        )
+                    except OpenAlexPageError as exc:
+                        self._record_works_page_failure([fid], exc, works_kept=0)
+                        continue
                     completed_ids.add(fid)
                     if self.tracker:
                         self.tracker.record_task(
@@ -953,13 +1028,16 @@ class OpenAlexFacultyCollector:
                     if edge.get("student_faculty_id") is None:
                         edge["student_faculty_id"] = student_pid
                 matched += 1
-                papers_collected += self._collect_works(
-                    None,
-                    f"{self.base_url}/authors/{oa_short_id}",
-                    author_consistency_score=student_score,
-                    is_faculty_work=False,
-                    student_contexts=student_edges,
-                )
+                try:
+                    papers_collected += self._collect_works(
+                        None,
+                        f"{self.base_url}/authors/{oa_short_id}",
+                        author_consistency_score=student_score,
+                        is_faculty_work=False,
+                        student_contexts=student_edges,
+                    )
+                except OpenAlexPageError as exc:
+                    logger.warning("[OpenAlex Students] %s — papers of author %s are incomplete.", exc, oa_short_id)
         except (QuotaExhaustedError, ApiRateLimitError, HostCircuitOpenError) as exc:
             rate_limited = True
             logger.warning("[OpenAlex Student Papers] %s — stopping student papers stage cleanly.", exc)
