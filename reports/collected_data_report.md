@@ -1,3 +1,5 @@
+> **⚠ DESATUALIZADO (2026-12-09).** Este relatório descreve um estado de 2026-12-04 (4.775 publicações). O banco atual tem 1.681 obras. O estado vigente é gerado do banco por `audit-research coverage`; veja [`reports/qualidade/`](qualidade/) e [`docs/qualidade/`](../docs/qualidade/README.md). Mantido apenas como registro histórico.
+
 # Micro Relatório dos Dados Coletados
 
 > **Referência:** estado atual gravado em `data/fea_usp_docentes.sqlite` e `cache/publications/raw/` (2026-12-04). Os novos coletores implementados (`mentorship_links`, OpenAlex sem limite de 200 obras, ORCID `/works` e BDPI Estágio 1) ainda não foram executados sobre este banco; na próxima execução de `collect-faculty`, o schema migra automaticamente para 5 tabelas com `consistency_score`.

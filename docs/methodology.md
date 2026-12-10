@@ -157,3 +157,16 @@ O banco [fea_usp_docentes.sqlite](../data/fea_usp_docentes.sqlite) foi normaliza
 1. **Histórico de turmas (`obterTurma` e `disciplinasOferecidasInicial`):** os sistemas JúpiterWeb e Janus expõem publicamente apenas os oferecimentos do período letivo vigente; portanto, séries semestrais de ministração de turmas dependem de coletas periódicas contínuas (ao contrário das versões de ementa `verdis=1..N`, que possuem histórico retroativo).
 2. **Cobertura bibliográfica em Economia no Brasil:** bases internacionais como o OpenAlex têm menor cobertura histórica para livros nacionais, capítulos em português, notas técnicas e artigos pré-2000; o Estágio 2 mitiga parcialmente essa lacuna consultando BDPI/USP, CAPES, OpenAIRE, CORE e arXiv.
 3. **Paywalls e restrições de acesso:** obras sob paywall permanecem legitimamente classificadas como `metadata_only` (sem contorno de barreiras ou CAPTCHAs), o que deve ser considerado em análises sobre textos completos disponíveis (`download_status = 'downloaded'`), diferenciando-as do universo total de publicações (`publications`).
+
+### 6.1 Cobertura, erros e viés medidos (atualização 2026-12-09)
+
+A seção acima lista limitações **esperadas**. A medição sobre o banco real revelou limitações **adicionais e maiores**, documentadas em [qualidade/](qualidade/README.md). As que mais afetam conclusões:
+
+4. **Paginação truncada (E1) e viés temporal (V2):** na coleta de 2026-12-07, a segunda página de obras do OpenAlex retornou HTTP 401 em todos os lotes e foi lida como "sem mais resultados"; cada lote guardou só as 200 obras mais recentes. O recall frente ao OpenAlex é de 26,8%, e as obras antigas são as que faltam. O relato do defeito foi corrigido; **os dados ainda não foram recoletados** (decisão D2).
+5. **Painel só com docentes atuais (V1):** não há docente com afiliação encerrada; análises históricas sofrem de viés de sobrevivência.
+6. **Docentes sem ORCID sub-representados (V3):** 22,2 obras por docente nos que têm ORCID e OpenAlex, 2,5 nos que só têm OpenAlex, 0 nos 31 sem identificador forte.
+7. **Identificadores de homônimos (E2):** quatro docentes têm ORCID/OpenAlex que parecem pertencer a outra pessoa; um deles foi confirmado por leitura manual. A confiança de casamento por nome é constante (0,95) e não discrimina (E3).
+8. **"Não coletado" não significa "indisponível" (E4):** 52,8% das obras só têm falhas transitórias (limite de requisições, circuito aberto).
+9. **Fontes ausentes (E5, V9):** orientações, teses e produção institucional estão praticamente ausentes porque as fontes não responderam.
+
+Toda análise deve cumprir a **regra de relato** do viés aplicável ([vieses.md](qualidade/vieses.md)) e anexar o relatório de cobertura gerado por `audit-research coverage`. A precisão da atribuição ainda **não foi medida**; o protocolo está em [qualidade/protocolo_validacao.md](qualidade/protocolo_validacao.md).
