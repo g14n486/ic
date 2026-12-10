@@ -258,10 +258,11 @@ class TestPackageBoundaries(unittest.TestCase):
     def test_packages_respect_strict_clean_code_layer_boundaries(self) -> None:
         root = Path(__file__).resolve().parent.parent / "packages"
         rules = {
-            "academic-core": {"faculty_collector", "publication_collector", "text_processing"},
-            "faculty-collector": {"publication_collector", "text_processing"},
-            "publication-collector": {"faculty_collector", "text_processing"},
-            "text-processing": {"faculty_collector", "publication_collector"},
+            "academic-core": {"faculty_collector", "publication_collector", "text_processing", "research_audit"},
+            "faculty-collector": {"publication_collector", "text_processing", "research_audit"},
+            "publication-collector": {"faculty_collector", "text_processing", "research_audit"},
+            "text-processing": {"faculty_collector", "publication_collector", "research_audit"},
+            "research-audit": {"faculty_collector", "publication_collector", "text_processing"},
         }
         for pkg_dir_name, forbidden_tops in rules.items():
             pkg_src = root / pkg_dir_name / "src"

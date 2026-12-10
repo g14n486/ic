@@ -9,6 +9,7 @@ dependencies = [
     "faculty-collector",
     "publication-collector",
     "text-processing",
+    "research-audit",
 ]
 
 [project.optional-dependencies]
@@ -31,6 +32,7 @@ academic-core = { workspace = true }
 faculty-collector = { workspace = true }
 publication-collector = { workspace = true }
 text-processing = { workspace = true }
+research-audit = { workspace = true }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
