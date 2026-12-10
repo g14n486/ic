@@ -14,6 +14,7 @@ from research_audit.failure_reasons import (
     classify_fulltext_outcome,
 )
 from research_audit.gates import GateThresholds, evaluate_gates
+from research_audit.lexicon import find_non_economics_terms, has_topic_text
 from research_audit_db import AuditDatabase
 
 CURRENT_YEAR = 2026
@@ -243,7 +244,7 @@ def _gold_ready_db(audit_db):
     return audit_db.commit()
 
 
-def test_gold_sample_is_reproducible_for_the_same_seed_and_stratified(audit_db, tmp_path):
+def test_gold_sample_is_reproducible_blind_and_stratified(audit_db, tmp_path):
     path = _gold_ready_db(audit_db)
     first, second, other = tmp_path / "a.csv", tmp_path / "b.csv", tmp_path / "c.csv"
     with open_readonly(path) as conn:
@@ -253,32 +254,49 @@ def test_gold_sample_is_reproducible_for_the_same_seed_and_stratified(audit_db, 
     assert first.read_text() == second.read_text()
     assert first.read_text() != other.read_text()
     with first.open(newline="") as handle:
-        rows = list(csv.DictReader(handle))
-    assert {r["stratum"] for r in rows} == {gold.STRATUM_FLAGGED, gold.STRATUM_BOTH_IDS}
-    assert all(r["label"] == "" for r in rows)
+        sheet = list(csv.DictReader(handle))
+    assert "stratum" not in sheet[0]  # the annotator must not see which rows the screen flagged
+    assert all(row["label"] == "" for row in sheet)
+    with gold.key_path_for(first).open(newline="") as handle:
+        key = list(csv.DictReader(handle))
+    assert {row["stratum"] for row in key} == {gold.STRATUM_FLAGGED, gold.STRATUM_BOTH_IDS}
+    assert {row["contribution_id"] for row in key} == {row["contribution_id"] for row in sheet}
 
 
-def test_precision_is_computed_with_uncertain_rows_reported_not_hidden(tmp_path):
-    annotated = tmp_path / "annotated.csv"
+def _write_annotation(tmp_path, labels, stratum=gold.STRATUM_BOTH_IDS):
+    annotated, key = tmp_path / "annotated.csv", tmp_path / "annotated.key.csv"
     with annotated.open("w", newline="") as handle:
         writer = csv.DictWriter(handle, fieldnames=list(gold.SAMPLE_COLUMNS))
         writer.writeheader()
-        labels = ["correct"] * 8 + ["incorrect"] * 1 + ["uncertain"] * 1 + [""] * 2
         for index, label in enumerate(labels):
-            writer.writerow({"contribution_id": index, "stratum": gold.STRATUM_BOTH_IDS, "label": label})
+            writer.writerow({"contribution_id": index, "label": label})
+    with key.open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(gold.KEY_COLUMNS)
+        writer.writerows((index, stratum) for index in range(len(labels)))
+    return annotated, key
 
-    report = gold.evaluate_precision(annotated)
+
+def test_precision_is_computed_with_uncertain_rows_reported_not_hidden(tmp_path):
+    labels = ["correct"] * 8 + ["incorrect"] * 1 + ["uncertain"] * 1 + [""] * 2
+    report = gold.evaluate_precision(*_write_annotation(tmp_path, labels))
 
     assert (report.labeled, report.unlabeled, report.uncertain) == (10, 2, 1)
     assert report.overall.estimate == pytest.approx(8 / 9)
     assert report.lower_bound_if_uncertain_wrong.estimate == pytest.approx(0.8)
+    assert report.by_stratum[gold.STRATUM_BOTH_IDS].total == 9
+
+
+def test_precision_rejects_rows_missing_from_the_key(tmp_path):
+    annotated, key = _write_annotation(tmp_path, ["correct", "correct"])
+    key.write_text("contribution_id,stratum\n0,orcid+openalex\n")  # row 1 missing
+    with pytest.raises(ValueError, match="not in the key file"):
+        gold.evaluate_precision(annotated, key)
 
 
 def test_precision_rejects_unknown_labels(tmp_path):
-    annotated = tmp_path / "bad.csv"
-    annotated.write_text("contribution_id,stratum,label\n1,orcid+openalex,maybe\n")
     with pytest.raises(ValueError, match="Invalid label"):
-        gold.evaluate_precision(annotated)
+        gold.evaluate_precision(*_write_annotation(tmp_path, ["maybe"]))
 
 
 # --- CLI ---------------------------------------------------------------------------------------
@@ -300,3 +318,40 @@ def test_cli_does_not_alter_the_audited_database(populated_db, tmp_path):
     main(["coverage", "--db", str(populated_db.path), "--output", str(tmp_path / "c.md")])
     main(["attribution", "--db", str(populated_db.path), "--output", str(tmp_path / "a.md")])
     assert populated_db.path.read_bytes() == before
+
+
+# --- lexicon -----------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "topic",
+    [
+        "Monetary Policy and Economic Impact",  # regression: a relevant-term whitelist rejected these
+        "Labor market dynamics and wage inequality",
+        "Banking stability, regulation, efficiency",
+        "Global Financial Crisis and Policies",
+        "Economic evaluation of cancer treatment costs",  # economics context wins over clinical words
+        "Insurgent violence and conflict",  # stems match at word start only ("surg" must not match "insurgent")
+        "Renewable energy and sustainable power systems",
+    ],
+)
+def test_lexicon_does_not_flag_economics_topics(topic):
+    assert find_non_economics_terms(topic) == ()
+
+
+@pytest.mark.parametrize(
+    ("topic", "expected_term"),
+    [
+        ("Colorectal Cancer Surgical Treatments", "cancer"),
+        ("Dental materials and restorations", "dental"),
+        ("Cardiac electrophysiology and arrhythmias", "cardiac"),
+        ("Layered Double Hydroxides Synthesis and Applications", "hydroxide"),
+    ],
+)
+def test_lexicon_flags_clearly_clinical_or_laboratory_topics_and_names_the_match(topic, expected_term):
+    assert expected_term in find_non_economics_terms(topic)
+
+
+def test_lexicon_ignores_missing_topic_text():
+    assert find_non_economics_terms(None, "") == ()
+    assert not has_topic_text(None, "  ")

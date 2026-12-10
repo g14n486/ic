@@ -148,7 +148,8 @@ def render_attribution_report(
     parts = [
         "# Triagem de atribuição de obras\n",
         f"- Gerado em: `{generated_at}` (UTC)\n- Banco: `{db_label}`\n- SHA-256 do banco: `{db_sha256}`\n",
-        "> **Isto é triagem, não veredito.** A heurística usa uma lista de palavras de áreas relevantes e erra nos dois sentidos. "
+        "> **Isto é triagem, não veredito.** Uma obra é sinalizada quando o texto de tópico traz vocabulário claramente clínico, de laboratório "
+        "ou de engenharia (`lexicon.py`); a heurística erra nos dois sentidos e sua precisão ainda não foi medida. "
         "Nenhum docente deve ser corrigido ou removido sem conferência manual; registre a decisão em `faculty_overrides.toml` "
         "com motivo e fonte.\n",
         f"Limiares: contaminação parcial ≥ {contamination_threshold:.0%} das obras fora da área; identidade provavelmente errada "
@@ -168,7 +169,10 @@ def render_attribution_report(
             + f"\n- Tópico do autor fora da área: {'sim' if finding.person_topic_off else 'não'}\n"
         )
         if finding.sample:
-            parts.append(table(["Obra", "Ano", "Tópico", "Título"], [[w.work_id, w.publication_year or "", w.primary_topic or "", w.title[:90]] for w in finding.sample]) + "\n")
+            parts.append(table(
+                    ["Obra", "Ano", "Tópico", "Termos que casaram", "Título"],
+                    [[w.work_id, w.publication_year or "", w.primary_topic or "", ", ".join(w.matched_terms), w.title[:80]] for w in finding.sample],
+                ) + "\n")
     return "\n".join(parts) + "\n"
 
 

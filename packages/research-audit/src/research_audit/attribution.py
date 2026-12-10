@@ -1,11 +1,12 @@
 """Screen faculty for works that may belong to a homonym.
 
-This is a *screening* instrument, not a verdict. It uses a coarse keyword list
-of FEA-relevant domains (`academic_core.text.ACADEMIC_DOMAIN_KEYWORDS`), so it
-has both false positives (a legitimate interdisciplinary paper) and false
-negatives (an off-topic paper whose topic text happens to contain a broad term
-such as "management"). Every flagged case needs human confirmation before any
-override is written to `faculty_overrides.toml`.
+This is a *screening* instrument, not a verdict. A work is "off-topic" when its topic
+text carries clearly clinical, laboratory or engineering vocabulary (see `lexicon.py`),
+so it has false positives (a legitimate interdisciplinary paper) and false negatives
+(an off-topic paper with none of those stems). The author-level signal comes from the
+existing `academic_core` domain check. Every flagged case needs human confirmation before
+any override is written to `faculty_overrides.toml`, and the screen's precision must be
+measured on the gold set (docs/qualidade/protocolo_validacao.md).
 """
 
 from __future__ import annotations
@@ -15,6 +16,8 @@ from dataclasses import dataclass, field
 from enum import StrEnum
 
 from academic_core.text import has_relevant_academic_domain
+
+from .lexicon import find_non_economics_terms, has_topic_text
 
 DEFAULT_CONTAMINATION_THRESHOLD = 0.30
 DEFAULT_IDENTITY_THRESHOLD = 0.60
@@ -36,6 +39,7 @@ class OffTopicWork:
     title: str
     publication_year: int | None
     primary_topic: str | None
+    matched_terms: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -79,11 +83,6 @@ def classify_attribution(
     return AttributionVerdict.CLEAN
 
 
-def _work_is_relevant(primary_topic: str | None, topics: str | None) -> bool | None:
-    """True/False when topic text exists; None when the work carries no topic information."""
-    return has_relevant_academic_domain(primary_topic, summary=topics)
-
-
 def _person_topic_is_off(row: sqlite3.Row) -> bool:
     relevant = has_relevant_academic_domain(
         row["primary_topic"],
@@ -117,8 +116,8 @@ def audit_faculty_attribution(
             """,
             (person["person_id"],),
         ).fetchall()
-        off_topic = [w for w in works if _work_is_relevant(w["primary_topic"], w["topics"]) is False]
-        judged = sum(1 for w in works if _work_is_relevant(w["primary_topic"], w["topics"]) is not None)
+        judged = sum(1 for w in works if has_topic_text(w["primary_topic"], w["topics"]))
+        off_topic = [w for w in works if find_non_economics_terms(w["primary_topic"], w["topics"])]
         person_off = _person_topic_is_off(person)
         findings.append(
             AttributionFinding(
@@ -137,7 +136,13 @@ def audit_faculty_attribution(
                 off_topic_works=len(off_topic),
                 person_topic_off=person_off,
                 sample=[
-                    OffTopicWork(int(w["work_id"]), w["title"], w["publication_year"], w["primary_topic"])
+                    OffTopicWork(
+                        int(w["work_id"]),
+                        w["title"],
+                        w["publication_year"],
+                        w["primary_topic"],
+                        find_non_economics_terms(w["primary_topic"], w["topics"]),
+                    )
                     for w in off_topic[:_SAMPLE_WORKS_PER_FINDING]
                 ],
             )

@@ -27,11 +27,14 @@ STRATUM_BOTH_IDS = "orcid+openalex"
 STRATUM_OPENALEX_ONLY = "openalex_only"
 _STRATA = (STRATUM_FLAGGED, STRATUM_BOTH_IDS, STRATUM_OPENALEX_ONLY)
 
+# The annotation sheet deliberately omits the stratum (it would reveal which rows the screen
+# flagged); strata live in a separate key file that only the evaluation reads.
 SAMPLE_COLUMNS = (
-    "contribution_id", "stratum", "person_id", "person_name", "work_id", "title",
+    "contribution_id", "person_id", "person_name", "work_id", "title",
     "publication_year", "doi", "work_topic", "match_method", "match_confidence",
     "label", "annotator", "notes",
 )
+KEY_COLUMNS = ("contribution_id", "stratum")
 _WILSON_Z_95 = 1.959964
 
 
@@ -77,6 +80,10 @@ def _stratum_of(tier_both_ids: bool, flagged: bool) -> str:
     return STRATUM_BOTH_IDS if tier_both_ids else STRATUM_OPENALEX_ONLY
 
 
+def key_path_for(sheet: Path) -> Path:
+    return sheet.with_name(f"{sheet.stem}.key{sheet.suffix}")
+
+
 def export_gold_sample(
     conn: sqlite3.Connection,
     output: Path,
@@ -89,7 +96,8 @@ def export_gold_sample(
 
     The same database and seed always yield the same rows, so two annotators
     receive the same sheet. Strata are sampled in equal shares so rare, risky
-    groups are not drowned out by the large, mostly-correct ones.
+    groups are not drowned out by the large, mostly-correct ones. The sheet is
+    blind to the strata; `key_path_for(output)` maps each row to its stratum.
     """
     rows = conn.execute(
         """
@@ -117,21 +125,31 @@ def export_gold_sample(
     with output.open("w", newline="", encoding="utf-8") as handle:
         writer = csv.writer(handle)
         writer.writerow(SAMPLE_COLUMNS)
-        for stratum, row in chosen:
+        for _, row in chosen:
             writer.writerow([
-                row["contribution_id"], stratum, row["person_id"], row["full_name"], row["work_id"],
+                row["contribution_id"], row["person_id"], row["full_name"], row["work_id"],
                 row["title"], row["publication_year"], row["doi"], row["primary_topic"],
                 row["match_method"], row["match_confidence"], "", "", "",
             ])
+    with key_path_for(output).open("w", newline="", encoding="utf-8") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(KEY_COLUMNS)
+        writer.writerows((row["contribution_id"], stratum) for stratum, row in chosen)
     return len(chosen)
 
 
-def evaluate_precision(annotated_csv: Path) -> PrecisionReport:
+def _read_strata(key_csv: Path) -> dict[str, str]:
+    with key_csv.open(newline="", encoding="utf-8") as handle:
+        return {row["contribution_id"]: row["stratum"] for row in csv.DictReader(handle)}
+
+
+def evaluate_precision(annotated_csv: Path, key_csv: Path) -> PrecisionReport:
     """Score an annotated sample: precision of the attributions with Wilson intervals.
 
     `uncertain` rows are excluded from the point estimate but reported, and a
     pessimistic lower bound counts them all as wrong, so doubt is never hidden.
     """
+    strata = _read_strata(key_csv)
     labeled = unlabeled = uncertain = 0
     correct = incorrect = 0
     stratum_counts: dict[str, list[int]] = defaultdict(lambda: [0, 0])
@@ -147,7 +165,10 @@ def evaluate_precision(annotated_csv: Path) -> PrecisionReport:
             if label == LABEL_UNCERTAIN:
                 uncertain += 1
                 continue
-            counts = stratum_counts[row["stratum"]]
+            stratum = strata.get(row["contribution_id"])
+            if stratum is None:
+                raise ValueError(f"Contribution {row['contribution_id']} is not in the key file {key_csv}")
+            counts = stratum_counts[stratum]
             counts[1] += 1
             if label == LABEL_CORRECT:
                 correct += 1

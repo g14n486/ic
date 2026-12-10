@@ -52,6 +52,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     evaluate = commands.add_parser("gold-evaluate", help="Compute attribution precision from an annotated sample.")
     evaluate.add_argument("annotated_csv")
+    evaluate.add_argument("--key", default=None, help="Stratum key file (default: <annotated>.key.csv written by gold-sample).")
     return parser
 
 
@@ -137,12 +138,18 @@ def _run_gold_sample(args: argparse.Namespace) -> int:
     with open_readonly(db_path) as conn:
         flagged = gold.flagged_ids(attribution.audit_faculty_attribution(conn))
         written = gold.export_gold_sample(conn, Path(args.output), size=args.size, seed=args.seed, flagged_person_ids=flagged)
-    print(f"Wrote {written} rows to {args.output} (seed={args.seed}, db sha256={file_sha256(db_path)})", file=sys.stderr)
+    print(
+        f"Wrote {written} rows to {args.output} and the stratum key to {gold.key_path_for(Path(args.output))} "
+        f"(seed={args.seed}, db sha256={file_sha256(db_path)}). Do not show the key to annotators.",
+        file=sys.stderr,
+    )
     return EXIT_OK
 
 
 def _run_gold_evaluate(args: argparse.Namespace) -> int:
-    sys.stdout.write(render_precision_report(gold.evaluate_precision(Path(args.annotated_csv))))
+    annotated = Path(args.annotated_csv)
+    key = Path(args.key) if args.key else gold.key_path_for(annotated)
+    sys.stdout.write(render_precision_report(gold.evaluate_precision(annotated, key)))
     return EXIT_OK
 
 
