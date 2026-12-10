@@ -11,7 +11,7 @@ from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
-from .sql_schema import CORE_DOMAIN_TABLES, FULL_SCHEMA_SQL
+from .sql_schema import CORE_DOMAIN_TABLES, FULL_SCHEMA_SQL, SCHEMA_VERSION
 
 ALL_TABLES: tuple[str, ...] = CORE_DOMAIN_TABLES
 
@@ -185,6 +185,7 @@ def ensure_schema(db_path: Path) -> dict[str, int] | None:
     migrated_nojson = migrate_json_v13_database_if_needed(db_path)
     with open_sqlite(db_path) as conn:
         conn.executescript(FULL_SCHEMA_SQL)
+        conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")  # int constant: PRAGMA takes no bound parameter
         conn.execute("PRAGMA foreign_keys = ON")
     return migrated_nojson if migrated_nojson is not None else migrated
 

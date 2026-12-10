@@ -21,6 +21,8 @@ from academic_core.capes_catalog import (
 from academic_core.collection_tracking import CollectionRunTracker
 from academic_core.config import load_base_config, load_faculty_overrides
 from academic_core.db import ALL_TABLES, count_tables, ensure_schema, open_sqlite
+from academic_core.domain_mappings import map_category_to_work_type
+from academic_core.sql_schema import SCHEMA_VERSION
 from academic_core.http import (
     CachedHttpClient,
     HostCircuitBreaker,
@@ -212,6 +214,19 @@ class TestTextNormalization(unittest.TestCase):
 
 
 class TestDatabaseSchema(unittest.TestCase):
+    def test_ensure_schema_records_the_schema_version_in_user_version(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "versioned.sqlite"
+            ensure_schema(db_path)
+            with open_sqlite(db_path) as conn:
+                self.assertEqual(conn.execute("PRAGMA user_version").fetchone()[0], SCHEMA_VERSION)
+
+    def test_orcid_work_types_without_a_close_category_are_not_all_filed_as_other(self) -> None:
+        self.assertEqual(map_category_to_work_type("PREPRINT"), "working_paper")
+        self.assertEqual(map_category_to_work_type("edited_book"), "book")
+        self.assertEqual(map_category_to_work_type("conference_abstract"), "conference_paper")
+        self.assertEqual(map_category_to_work_type("magazine_article"), "other")
+
     def test_ensure_schema_creates_13_strict_tables_and_3_analytical_views(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             db_path = Path(tmp) / "test.sqlite"

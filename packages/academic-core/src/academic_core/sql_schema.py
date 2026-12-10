@@ -18,6 +18,9 @@ CORE_DOMAIN_TABLES: tuple[str, ...] = (
     "collection_tasks",
 )
 
+# Stored in `PRAGMA user_version`. 0 means a database created before versioning existed.
+SCHEMA_VERSION = 1
+
 _DATE_CHECK_FMT = "{col} GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]' AND date({col}) IS {col}"
 _TS_CHECK_FMT = (
     "{col} GLOB '[0-9][0-9][0-9][0-9]-[0-1][0-9]-[0-3][0-9]T[0-2][0-9]:[0-5][0-9]:[0-5][0-9]Z' "
