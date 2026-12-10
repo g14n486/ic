@@ -28,6 +28,7 @@ from academic_core.provenance import (
     merge_consolidated_terms,
     record_source_evidence,
 )
+from academic_core.scoring import IdentityEvidence, compute_person_identity_score
 from academic_core.text import (
     clean_text,
     expand_date_range,
@@ -96,11 +97,16 @@ class FacultyStore:
         lattes_id = normalize_external_id("lattes", record.lattes_url)
         if lattes_id and not (len(lattes_id) == 16 and lattes_id.isdigit()):
             lattes_id = None
-        has_deterministic_id = bool(record.orcid_url or record.openalex_id or lattes_id)
         create_score = (
             max(-1.0, min(1.0, float(record.consistency_score)))
             if record.consistency_score is not None
-            else (0.95 if has_deterministic_id else 0.35)
+            else compute_person_identity_score(
+                IdentityEvidence(
+                    strong_id_count=sum(bool(identifier) for identifier in (record.orcid_url, record.openalex_id, lattes_id)),
+                    supporting_signals=0,
+                    against_signals=0,
+                )
+            )
         )
 
         outcome = self.resolver.resolve_person(
@@ -190,9 +196,8 @@ class FacultyStore:
 
         if record.consistency_score is not None:
             consistency = max(-1.0, min(1.0, float(record.consistency_score)))
-        elif has_deterministic_id:
-            consistency = max(float(existing["consistency_score"]), 0.95)
         else:
+            # Collection never raises a stored score: only `audit-research rescore` weighs identity evidence.
             consistency = float(existing["consistency_score"])
 
         conn.execute(
@@ -427,10 +432,7 @@ class FacultyStore:
                     now_iso=now,
                     cache=er_cache,
                 ):
-                    active_conn.execute(
-                        "UPDATE persons SET consistency_score = MAX(consistency_score, 0.95), updated_at = ? WHERE person_id = ?",
-                        (now, faculty_id),
-                    )
+                    active_conn.execute("UPDATE persons SET updated_at = ? WHERE person_id = ?", (now, faculty_id))
                 self._on_mutate()
                 return
 
@@ -462,10 +464,7 @@ class FacultyStore:
                     now_iso=now,
                     cache=er_cache,
                 )
-                active_conn.execute(
-                    "UPDATE persons SET consistency_score = MAX(consistency_score, 0.95), updated_at = ? WHERE person_id = ?",
-                    (now, faculty_id),
-                )
+                active_conn.execute("UPDATE persons SET updated_at = ? WHERE person_id = ?", (now, faculty_id))
         self._on_mutate()
 
     def add_historical_record(

@@ -1043,7 +1043,7 @@ class TestFacultyCollectors(unittest.TestCase):
         self.assertEqual(stats["authors_unmatched"], 0)
         fac = self.repo.list_faculty()[0]
         self.assertIsNone(fac["openalex_id"])
-        self.assertGreaterEqual(fac["consistency_score"], 0.95)
+        self.assertEqual(fac["consistency_score"], 0.55)  # one unverified identifier: see docs/consistency_score.md §2.4
 
     def test_openalex_uncapped_pagination_collects_all_works(self) -> None:
         self.repo.upsert_faculty(FacultyUpsert(full_name="Ana Costa", openalex_id="A100", consistency_score=0.95))
